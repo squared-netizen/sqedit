@@ -252,6 +252,11 @@ same "recipe import: only where the name is used and not imported" 'src/other.cp
     printf 'recipe{name = "outside", summary = "no ..", args = {}, run = function() read("../x") end}\n'
     printf 'recipe{name = "module", summary = "the workspace%ss own", args = {"what"}, run = function(what)\n' "'"
     printf '  insert("src/main.cpp", 1, "// " .. what)\nend}\n'
+    printf 'recipe{name = "spin", summary = "never ends", args = {}, run = function() while true do end end}\n'
+    printf 'recipe{name = "dodge", summary = "catches the stop", args = {}, run = function()\n'
+    printf '  while true do pcall(function() while true do end end) end\nend}\n'
+    printf 'recipe{name = "hoard", summary = "grows forever", args = {}, run = function()\n'
+    printf '  local t = {}\n  while true do t[#t + 1] = string.rep("x", 1000000) .. #t end\nend}\n'
 } > ws/refactors.lua
 before=$(cat ws/src/main.cpp ws/src/other.cpp)
 err=$(cd ws && "$SQEDIT" recipe half --in-place 2>&1); st=$?
@@ -262,6 +267,11 @@ status "a recipe reads nothing outside the workspace" 1 sh -c "cd ws && \"$SQEDI
 same "the workspace's recipe of a name wins" 'src/main.cpp:1:1: "" -> "// x\n"' "$(cd ws && "$SQEDIT" recipe module x)"
 status "a recipe given the wrong arguments" 2 sh -c "cd ws && \"$SQEDIT\" recipe module"
 status "no recipe of that name" 2 sh -c "cd ws && \"$SQEDIT\" recipe nothing"
+err=$(cd ws && "$SQEDIT" recipe spin 2>&1); st=$?
+same "a recipe that never ends: stopped, status 1" "sqedit: recipe spin: ./refactors.lua:10: ran past 100 million steps|1" "$err|$st"
+status "a recipe that catches the stop is stopped again" 1 sh -c "cd ws && \"$SQEDIT\" recipe dodge"
+err=$(cd ws && "$SQEDIT" recipe hoard 2>&1); st=$?
+same "a recipe that grows forever: out of its memory, status 1" "sqedit: recipe hoard: not enough memory|1" "$err|$st"
 rm ws/refactors.lua
 out=$(printf '{"sq":1,"command":"recipe.plan","args":{"root":"ws","name":"import","args":["connect_to","app.network"]}}' | "$SQEDIT" call)
 same "call recipe.plan: the file, under root" "ws/src/other.cpp|1" \
