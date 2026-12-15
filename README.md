@@ -22,6 +22,29 @@ Exit status as grep's: 0 matched (or changed as expected), 1 no match or a
 count other than `--expect`, 2 a usage, pattern or file error, reported with
 where it is (`sqedit: pattern:1:14: expected a closing quote`).
 
+## Refactors: `call`, plan then apply
+
+For editors and other tools, sqedit speaks the SDK's tool protocol (squared's
+`docs/developer/sdk-tools.md`): one JSON request on standard input, one JSON
+response on standard output, and `sqedit describe` for what it can be asked.
+
+```sh
+echo '{"sq":1,"command":"replace.plan","args":{"pattern":"{\"foo\"}","replacement":"bar","files":["a.c","b.c"]}}' \
+  | sqedit call > plan.json
+```
+
+- **`replace.plan`** (`pattern`, `replacement`, `files`; `grammars`, `whole`,
+  `literal`): every change, nothing written. Each file that would change
+  comes with its `size` and `hash`, and each change with its bytes
+  (`begin`, `end`), its `line` and `column`, the `old` text and the `new`.
+- **`replace.apply`** (`files` as the plan gives them, `count`): makes the
+  changes, every file or none. A file that is not the one planned for
+  (`changed`), changes that overlap (`overlapping`) or run past a file's end
+  (`out_of_range`), or a count other than `count`, write nothing. Every file
+  is written beside itself first, and only then renamed over it.
+
+Show the plan, then send its `result` back as `replace.apply`'s `args`.
+
 ## Patterns
 
 Parsing expression grammars, written as LPeg's `re` module writes them. A
