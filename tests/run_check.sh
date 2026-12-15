@@ -174,6 +174,48 @@ same "pick -x: not inside a line" "" "$(printf 'xsecret=1\n' | "$SQEDIT" pick -x
 same "pick -x: the last field" "192.168.1.5:37000" \
     "$(printf 'name _adb-tls-connect._tcp 192.168.1.5:37000\n' | "$SQEDIT" pick -x '(%S* %s+)* {%S+} %s*')"
 
+# --- call: replace.plan, then replace.apply, every file or none -------------------
+printf 'int foo = 1;\nfoo(foo);\n' > r1.c
+printf 'bar foo\n' > r2.c
+same "describe: the tool" "sqedit" "$("$SQEDIT" describe | "$SQEDIT" json tool)"
+same "describe: the protocol it speaks" "1" "$("$SQEDIT" describe | "$SQEDIT" json speaks.0)"
+printf '{"sq":1,"command":"replace.plan","args":{"pattern":"{\\"foo\\"}","replacement":"qux","files":["r1.c","r2.c"]}}' \
+    | "$SQEDIT" call > plan.json
+same "replace.plan: the count" "4" "$("$SQEDIT" json result.count plan.json)"
+same "replace.plan: a change's line" "2" "$("$SQEDIT" json result.files.0.changes.1.line plan.json)"
+same "replace.plan: a change's old text" "foo" "$("$SQEDIT" json result.files.0.changes.1.old plan.json)"
+same "replace.plan: a file's stamp" "23" "$("$SQEDIT" json result.files.0.size plan.json)"
+printf '{"sq":1,"command":"replace.apply","args":%s}' "$("$SQEDIT" json result plan.json)" > apply.json
+status "replace.apply: made" 0 "$SQEDIT" call < apply.json
+same "replace.apply: the first file" "$(printf 'int qux = 1;\nqux(qux);')" "$(cat r1.c)"
+same "replace.apply: the second file" "bar qux" "$(cat r2.c)"
+out=$("$SQEDIT" call < apply.json); st=$?
+same "replace.apply over a changed file: status 1" 1 "$st"
+same "replace.apply over a changed file: the code" "changed" "$(printf '%s' "$out" | "$SQEDIT" json error.code)"
+printf 'aaaa\n' > r3.c
+printf 'bbbb\n' > r4.c
+s3=$(printf '{"sq":1,"command":"replace.plan","args":{"pattern":"\\"a\\"","replacement":"x","files":["r3.c"]}}' \
+    | "$SQEDIT" call | "$SQEDIT" json result.files.0.hash)
+s4=$(printf '{"sq":1,"command":"replace.plan","args":{"pattern":"\\"b\\"","replacement":"x","files":["r4.c"]}}' \
+    | "$SQEDIT" call | "$SQEDIT" json result.files.0.hash)
+out=$(printf '{"sq":1,"command":"replace.apply","args":{"files":[{"path":"r3.c","size":5,"hash":"%s","changes":[{"begin":0,"end":1,"new":"x"}]},{"path":"r4.c","size":5,"hash":"%s","changes":[{"begin":0,"end":2,"new":"x"},{"begin":1,"end":3,"new":"y"}]}]}}' "$s3" "$s4" \
+    | "$SQEDIT" call)
+same "replace.apply, changes that overlap: the code" "overlapping" "$(printf '%s' "$out" | "$SQEDIT" json error.code)"
+same "replace.apply, changes that overlap: nothing written" "aaaa" "$(cat r3.c)"
+out=$(printf '{"sq":1,"command":"replace.apply","args":{"count":2,"files":[{"path":"r3.c","size":5,"hash":"%s","changes":[{"begin":0,"end":1,"new":"x"}]}]}}' "$s3" \
+    | "$SQEDIT" call)
+same "replace.apply, not the count expected: the code" "count" "$(printf '%s' "$out" | "$SQEDIT" json error.code)"
+same "replace.apply, not the count expected: nothing written" "aaaa" "$(cat r3.c)"
+out=$(printf '{"sq":1,"command":"replace.plan","args":{"pattern":"\\"open","replacement":"x","files":["r3.c"]}}' | "$SQEDIT" call)
+same "replace.plan, a pattern error: the code" "pattern" "$(printf '%s' "$out" | "$SQEDIT" json error.code)"
+out=$(printf '{"sq":1,"command":"replace.plan","args":{"pattern":"\\"a\\"","replacement":"{2}","files":["r3.c"]}}' | "$SQEDIT" call)
+same "replace.plan, a capture it does not have: the code" "replacement" "$(printf '%s' "$out" | "$SQEDIT" json error.code)"
+same "call, an unknown command: the code" "command" \
+    "$(printf '{"sq":1,"command":"nothing"}' | "$SQEDIT" call | "$SQEDIT" json error.code)"
+same "call, another version: the code" "version" \
+    "$(printf '{"sq":2,"command":"replace.plan"}' | "$SQEDIT" call | "$SQEDIT" json error.code)"
+status "call, a request that is not JSON" 2 sh -c "printf 'nope' | \"$SQEDIT\" call"
+
 # --- errors ------------------------------------------------------------------------
 err=$("$SQEDIT" match '"unclosed' classes.cpp 2>&1); st=$?
 same "a pattern error: status 2" 2 "$st"

@@ -9,6 +9,7 @@
 //   sqedit sub PATTERN REPLACEMENT [FILE...]  every match replaced
 //   sqedit wrap PATTERN BEFORE AFTER [FILE...] a line (or --lines N) wrapped
 //   sqedit json PATH [FILE]                   a value from JSON, by a dotted path
+//   sqedit call < request.json                replace.plan, replace.apply (JSON)
 //
 // A command that changes a file takes --expect N, the number of matches the
 // script assumes: a different number fails it, with nothing written. Exit
@@ -25,7 +26,7 @@ namespace {
 using Match = sq::text::PatternMatch;
 using sq::text::Pattern;
 
-constexpr std::string_view version = "0.2.0";
+constexpr std::string_view version = "0.3.0";
 
 constexpr std::string_view usage_text = R"(usage: sqedit COMMAND ARGUMENTS [FILE...]
 
@@ -48,6 +49,11 @@ constexpr std::string_view usage_text = R"(usage: sqedit COMMAND ARGUMENTS [FILE
   json PATH [FILE]                     the value at a dotted path
                                        (consumers.sqterm.key, items.0): a string
                                        as itself, anything else as JSON
+
+  call                                 one JSON request on standard input
+                                       (replace.plan, replace.apply), one JSON
+                                       response out: the SDK's tool protocol
+  describe                             what call can be asked, as JSON
 
   -x           match, pick, sub: the pattern must match the whole line
                (or, with --whole, the whole file), as grep -x
@@ -588,6 +594,325 @@ int cmd_json(const Options& o) {
     return 0;
 }
 
+// ---- call and describe: the SDK's tool protocol ---------------------------
+//
+// One JSON request on standard input, one JSON response on standard output
+// (squared's docs/developer/sdk-tools.md). A refactor plans its changes with
+// replace.plan, shows them, then makes them with replace.apply, which writes
+// every file or none.
+
+using sq::data::JsonValue;
+
+/// Why a call failed: a short stable code, for programs, and a sentence.
+struct CallFailure {
+    std::string code;
+    std::string message;
+};
+
+[[noreturn]] void refuse(std::string code, std::string message) { throw CallFailure{std::move(code), std::move(message)}; }
+
+const JsonValue* member(const JsonValue& o, std::string_view key) { return o.object_if() ? o.find(key) : nullptr; }
+
+std::string string_arg(const JsonValue& o, std::string_view key, std::string_view where = "") {
+    const JsonValue* v = member(o, key);
+    const std::string* s = v ? v->string_if() : nullptr;
+    if (!s) refuse("args", std::format("{}'{}' must be a string", where, key));
+    return *s;
+}
+
+bool flag_arg(const JsonValue& o, std::string_view key) {
+    const JsonValue* v = member(o, key);
+    if (!v) return false;
+    const bool* b = v->boolean_if();
+    if (!b) refuse("args", std::format("'{}' must be true or false", key));
+    return *b;
+}
+
+std::optional<std::uint64_t> whole_number(const JsonValue& v) {
+    if (const auto* u = v.unsigned_integer_if()) return *u;
+    if (const auto* i = v.signed_integer_if(); i && *i >= 0) return static_cast<std::uint64_t>(*i);
+    return std::nullopt;
+}
+
+std::uint64_t number_arg(const JsonValue& o, std::string_view key, std::string_view where) {
+    const JsonValue* v = member(o, key);
+    const auto n = v ? whole_number(*v) : std::nullopt;
+    if (!n) refuse("args", std::format("{}'{}' must be a whole number", where, key));
+    return *n;
+}
+
+const JsonValue::Array& array_arg(const JsonValue& o, std::string_view key, std::string_view where = "") {
+    const JsonValue* v = member(o, key);
+    const JsonValue::Array* a = v ? v->array_if() : nullptr;
+    if (!a) refuse("args", std::format("{}'{}' must be a list", where, key));
+    return *a;
+}
+
+std::string hex(std::uint64_t n) { return std::format("{:016x}", n); }
+
+std::string call_read(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) refuse("unreadable", std::format("{}: cannot read it", path));
+    return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+/// The pattern and replacement a plan reads, or the call's failure.
+struct Plan {
+    Pattern pattern;
+    sq::text::Replacement replacement;
+    bool whole;
+};
+
+Plan plan_from(const JsonValue& args) {
+    const std::string source = string_arg(args, "pattern");
+    const std::string with = string_arg(args, "replacement");
+    std::vector<sq::text::PatternGrammar> grammars;
+    if (member(args, "grammars")) {
+        for (const JsonValue& g : array_arg(args, "grammars")) {
+            const std::string* name = g.string_if();
+            if (!name) refuse("args", "'grammars' must list names or .peg files");
+            try {
+                grammars.push_back(grammar(*name));
+            } catch (const Failure& f) {
+                refuse("grammar", f.message);
+            }
+        }
+    }
+    std::optional<Pattern> p;
+    if (flag_arg(args, "literal")) {
+        p = Pattern::literal(source);
+    } else {
+        auto compiled = Pattern::compile(source, grammars);
+        if (!compiled.has_value()) {
+            const sq::text::PatternPlace at = sq::text::pattern_place(compiled.error(), source, grammars);
+            const std::string_view where = at.text == 0 ? std::string_view("pattern") : grammars[at.text - 1].name;
+            refuse("pattern", std::format("{}:{}:{}: {}", where, at.line, at.column, compiled.error().what()));
+        }
+        p = std::move(*compiled);
+    }
+    auto r = sq::text::Replacement::compile(with);
+    if (!r.has_value()) {
+        const sq::text::TextPlace at = sq::text::text_place(with, r.error().at);
+        refuse("replacement", std::format("replacement:{}:{}: {}", at.line, at.column, r.error().what()));
+    }
+    return Plan{std::move(*p), std::move(*r), flag_arg(args, "whole")};
+}
+
+std::vector<std::string> files_arg(const JsonValue& args) {
+    std::vector<std::string> files;
+    for (const JsonValue& f : array_arg(args, "files")) {
+        const std::string* path = f.string_if();
+        if (!path) refuse("args", "'files' must list paths");
+        files.push_back(*path);
+    }
+    if (files.empty()) refuse("args", "'files' must list at least one file");
+    return files;
+}
+
+/// replace.plan: every change a pattern and replacement would make, with
+/// each file's stamp, so replace.apply can tell a file that moved on.
+JsonValue replace_plan(const JsonValue& args) {
+    const Plan plan = plan_from(args);
+    JsonValue::Array files;
+    std::uint64_t count = 0;
+    for (const std::string& path : files_arg(args)) {
+        const std::string text = call_read(path);
+        auto changes = sq::text::plan_changes(text, plan.pattern, plan.replacement, {.whole = plan.whole});
+        if (!changes.has_value()) {
+            const sq::text::PatternErrorCode code = changes.error().code;
+            const bool in_replacement = code == sq::text::PatternErrorCode::NoSuchCaptureNumber ||
+                                        code == sq::text::PatternErrorCode::NoSuchCaptureName;
+            refuse(in_replacement ? "replacement" : "pattern", std::format("{}: {}", path, changes.error().what()));
+        }
+        if (changes->empty()) continue;
+        JsonValue::Array listed;
+        for (const sq::text::TextChange& c : *changes) {
+            const sq::text::TextPlace at = sq::text::text_place(text, static_cast<std::size_t>(c.begin));
+            listed.emplace_back(JsonValue::Object{
+                {"begin", JsonValue(c.begin)},
+                {"end", JsonValue(c.end)},
+                {"line", JsonValue(static_cast<std::uint64_t>(at.line))},
+                {"column", JsonValue(static_cast<std::uint64_t>(at.column))},
+                {"old", JsonValue(std::string_view(text).substr(c.begin, c.end - c.begin))},
+                {"new", JsonValue(c.text)},
+            });
+        }
+        count += changes->size();
+        const sq::text::TextStamp stamp = sq::text::stamp_of(text);
+        files.emplace_back(JsonValue::Object{
+            {"path", JsonValue(path)},
+            {"size", JsonValue(stamp.size)},
+            {"hash", JsonValue(hex(stamp.hash))},
+            {"changes", JsonValue(std::move(listed))},
+        });
+    }
+    return JsonValue::Object{{"files", JsonValue(std::move(files))}, {"count", JsonValue(count)}};
+}
+
+/// A file's part, written beside it, not yet renamed over it.
+struct Part {
+    std::string path, part;
+};
+
+void remove_parts(const std::vector<Part>& parts) {
+    std::error_code ec;
+    for (const Part& p : parts) std::filesystem::remove(p.part, ec);
+}
+
+/// replace.apply: a plan's changes made, every file or none. A file that
+/// is not the one planned for (its size or hash), changes out of order or
+/// out of range, or a count that is not the plan's, write nothing.
+JsonValue replace_apply(const JsonValue& args) {
+    namespace fs = std::filesystem;
+    struct Made {
+        std::string path, text;
+    };
+    std::vector<Made> made;
+    std::uint64_t count = 0;
+    for (const JsonValue& f : array_arg(args, "files")) {
+        const std::string path = string_arg(f, "path", "each file's ");
+        if (std::ranges::contains(made, path, &Made::path)) refuse("args", std::format("{} is listed twice", path));
+        sq::text::TextStamp planned{.size = number_arg(f, "size", "each file's ")};
+        const std::string hash = string_arg(f, "hash", "each file's ");
+        const auto [end, ec] = std::from_chars(hash.data(), hash.data() + hash.size(), planned.hash, 16);
+        if (ec != std::errc() || end != hash.data() + hash.size() || hash.size() != 16)
+            refuse("args", std::format("{}: 'hash' must be 16 hex digits, as replace.plan gives it", path));
+        std::vector<sq::text::TextChange> changes;
+        for (const JsonValue& c : array_arg(f, "changes", "each file's ")) {
+            changes.push_back({.begin = number_arg(c, "begin", "each change's "),
+                               .end = number_arg(c, "end", "each change's "),
+                               .text = string_arg(c, "new", "each change's ")});
+        }
+        const std::string text = call_read(path);
+        auto changed = sq::text::apply_changes(text, planned, changes);
+        if (!changed.has_value()) {
+            using enum sq::text::ChangeErrorCode;
+            const sq::text::ChangeErrorCode code = changed.error().code;
+            const std::string_view word = code == Changed ? "changed" : code == OutOfRange ? "out_of_range" : "overlapping";
+            refuse(std::string(word), std::format("{}: {}; nothing was written", path, changed.error().what()));
+        }
+        count += changes.size();
+        made.push_back({path, std::move(*changed)});
+    }
+    if (made.empty()) refuse("args", "'files' must list at least one file");
+    if (const JsonValue* expected = member(args, "count")) {
+        const auto n = whole_number(*expected);
+        if (!n) refuse("args", "'count' must be a whole number");
+        if (*n != count)
+            refuse("count", std::format("the plan has {} changes, not the {} expected; nothing was written", count, *n));
+    }
+    // Every file is written beside itself first; only when all are written
+    // is any renamed over its file.
+    std::vector<Part> parts;
+    for (const Made& m : made) {
+        std::error_code ec;
+        const auto perms = fs::status(m.path, ec).permissions();
+        Part p{m.path, m.path + ".sqedit-part"};
+        std::ofstream o(p.part, std::ios::binary | std::ios::trunc);
+        o.write(m.text.data(), static_cast<std::streamsize>(m.text.size()));
+        o.flush();
+        const bool written = static_cast<bool>(o);
+        o.close();
+        parts.push_back(p);
+        if (!written) {
+            remove_parts(parts);
+            refuse("unwritable", std::format("{}: cannot write beside it; nothing was written", m.path));
+        }
+        if (!ec) fs::permissions(p.part, perms, ec);
+    }
+    JsonValue::Array written;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        std::error_code ec;
+        fs::rename(parts[i].part, parts[i].path, ec);
+        if (ec) {
+            remove_parts(std::vector(parts.begin() + static_cast<std::ptrdiff_t>(i), parts.end()));
+            std::string done;
+            for (const JsonValue& w : written) done += std::format(" {}", *w.string_if());
+            refuse("unwritable", std::format("{}: cannot replace it; {}", parts[i].path,
+                                             written.empty() ? std::string("nothing was written")
+                                                             : std::format("already written:{}", done)));
+        }
+        written.emplace_back(parts[i].path);
+    }
+    return JsonValue::Object{{"files", JsonValue(std::move(written))}, {"count", JsonValue(count)}};
+}
+
+std::string json_text(const JsonValue& v) {
+    auto text = sq::data::write_json(v);
+    if (!text) return R"({"sq":1,"ok":false,"error":{"code":"internal","message":"the response could not be written"}})";
+    return text.text;
+}
+
+int respond_error(std::string_view code, std::string_view message, int status) {
+    out(json_text(JsonValue::Object{
+        {"sq", JsonValue(std::uint64_t{1})},
+        {"ok", JsonValue(false)},
+        {"error", JsonValue(JsonValue::Object{{"code", JsonValue(code)}, {"message", JsonValue(message)}})},
+    }));
+    out("\n");
+    return status;
+}
+
+int cmd_call() {
+    const std::string request = read_stdin();
+    auto parsed = sq::data::parse_json(request);
+    if (!parsed) return respond_error("request", std::format("the request is not JSON: {}", parsed.error.message), 2);
+    const JsonValue& r = parsed.value;
+    if (!r.object_if()) return respond_error("request", "the request is not a JSON object", 2);
+    const JsonValue* sq_version = member(r, "sq");
+    if (!sq_version || whole_number(*sq_version) != 1u) return respond_error("version", "sqedit speaks version 1 (\"sq\": 1)", 1);
+    const JsonValue* command = member(r, "command");
+    const std::string* name = command ? command->string_if() : nullptr;
+    if (!name) return respond_error("request", "the request has no \"command\"", 2);
+    static const JsonValue no_args = JsonValue::Object{};
+    const JsonValue* args = member(r, "args");
+    if (!args || args->is_null()) args = &no_args;
+    if (!args->object_if()) return respond_error("args", "\"args\" must be an object", 1);
+    try {
+        JsonValue result;
+        if (*name == "replace.plan") result = replace_plan(*args);
+        else if (*name == "replace.apply") result = replace_apply(*args);
+        else return respond_error("command", std::format("no command '{}' (replace.plan, replace.apply; sqedit describe)", *name), 1);
+        out(json_text(JsonValue::Object{{"sq", JsonValue(std::uint64_t{1})}, {"ok", JsonValue(true)}, {"result", std::move(result)}}));
+        out("\n");
+        return 0;
+    } catch (const CallFailure& f) {
+        return respond_error(f.code, f.message, 1);
+    }
+}
+
+JsonValue arg(std::string_view type, bool required) {
+    return JsonValue::Object{{"type", JsonValue(type)}, {"required", JsonValue(required)}};
+}
+
+int cmd_describe() {
+    using O = JsonValue::Object;
+    const JsonValue plan = O{
+        {"summary", JsonValue("every change a pattern and replacement would make, each file stamped")},
+        {"args", JsonValue(O{{"pattern", arg("string", true)},
+                             {"replacement", arg("string", true)},
+                             {"files", arg("array", true)},
+                             {"grammars", arg("array", false)},
+                             {"whole", arg("boolean", false)},
+                             {"literal", arg("boolean", false)}})},
+        {"result", JsonValue(O{{"type", JsonValue("object")}})},
+    };
+    const JsonValue apply = O{
+        {"summary", JsonValue("a plan's changes made, every file or none")},
+        {"args", JsonValue(O{{"files", arg("array", true)}, {"count", arg("integer", false)}})},
+        {"result", JsonValue(O{{"type", JsonValue("object")}})},
+    };
+    out(json_text(O{
+        {"sq", JsonValue(std::uint64_t{1})},
+        {"tool", JsonValue("sqedit")},
+        {"version", JsonValue(version)},
+        {"speaks", JsonValue(JsonValue::Array{JsonValue(std::uint64_t{1})})},
+        {"commands", JsonValue(O{{"replace.plan", plan}, {"replace.apply", apply}})},
+    }));
+    out("\n");
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -600,6 +925,8 @@ int main(int argc, char** argv) {
         out(std::format("sqedit {}\n", version));
         return 0;
     }
+    if (args[0] == "call") return cmd_call();
+    if (args[0] == "describe") return cmd_describe();
     try {
         const std::string_view command = args[0];
         const Options o = parse(std::span(args).subspan(1));
