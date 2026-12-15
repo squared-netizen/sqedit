@@ -327,6 +327,33 @@ m.cppm:2:15: "import app.old" -> "import app.new"' "$(cd ws3 && "$SQEDIT" recipe
 same "recipe import: a name only in a comment or a string is not a use" "sqedit: the recipe changes nothing" \
     "$(cd ws3 && "$SQEDIT" recipe import connect_to app.net 2>&1)"
 
+# --- grammars of one's own: the workspace's grammars/, then the person's ---------
+mkdir -p ws4/grammars cfg/sqide/grammars
+cp ws2/a.cpp ws2/refactors.lua ws4/
+cat >> ws4/refactors.lua <<'LUA'
+recipe{name = "use", summary = "a grammar by name", args = {"name", "pattern"}, run = function(name, pattern)
+  local got = {}
+  for _, m in ipairs(match(pattern, {"a.cpp"}, {grammars = {name}})) do got[#got + 1] = m.text end
+  error(table.concat(got, "|"), 0)
+end}
+LUA
+printf 'piece <- {:comment: %s [^%%nl]* :}\n' "'#'" > ws4/grammars/cpp.peg
+printf 'kw <- %s\n' "'case'" > cfg/sqide/grammars/mine.peg
+printf 'x <- (\n' > ws4/grammars/bad.peg
+same "a workspace's cpp.peg is what scope reads" "sqedit: recipe at: 2:9 3:4 4:4 6:11 7:17 7:23 8:35 9:13 9:28" \
+    "$(cd ws4 && "$SQEDIT" recipe at code 2>&1)"
+same "the person's grammar, by its name" "sqedit: recipe use: case" \
+    "$(cd ws4 && XDG_CONFIG_HOME="$PWD/../cfg" "$SQEDIT" recipe use mine kw 2>&1)"
+same "a grammar no one has" "sqedit: recipe use: ./refactors.lua:11: grammars: no grammar 'mine' (sqedit ships c, cpp, ini and json; yours go in grammars/mine.peg)" \
+    "$(cd ws4 && XDG_CONFIG_HOME="$PWD/../nothing" "$SQEDIT" recipe use mine kw 2>&1)"
+same "a mistake in a grammar: its file, line and column" "sqedit: recipe use: ./refactors.lua:11: grammars/bad.peg:2:1: expected ')'" \
+    "$(cd ws4 && "$SQEDIT" recipe use bad "'x'" 2>&1)"
+same "a grammar's name is a name, not a path" "sqedit: recipe use: ./refactors.lua:11: grammars: '../x' is not a grammar's name (letters, digits, _ and -)" \
+    "$(cd ws4 && "$SQEDIT" recipe use ../x "'x'" 2>&1)"
+printf 'nothing <- %s\n' "'x'" > ws4/grammars/cpp.peg
+same "a cpp.peg with no piece rule" "sqedit: recipe at: ./refactors.lua:3: grammars/cpp.peg: scope reads C++ with a rule named piece, and this grammar has none" \
+    "$(cd ws4 && "$SQEDIT" recipe at code 2>&1)"
+
 # --- errors ------------------------------------------------------------------------
 err=$("$SQEDIT" match '"unclosed' classes.cpp 2>&1); st=$?
 same "a pattern error: status 2" 2 "$st"

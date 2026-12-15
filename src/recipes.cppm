@@ -31,6 +31,12 @@
 // alone; "all" (the default) touches anything. An #include's path, and a
 // header unit's, is code. cpp.peg's `piece` rule says which is which, and
 // other files are all code.
+//
+// `grammars` names the grammars a pattern may call. NAME is the
+// workspace's grammars/NAME.peg, else the person's in
+// ~/.config/sqide/grammars, else the one sqedit ships (c, cpp, ini, json);
+// so a grammars/cpp.peg of one's own changes what `scope` reads too. A
+// mistake in one is reported at its file, line and column.
 //   insert(path, line, text) a line put before `line` (1-based; one past
 //                           the last puts it at the end)
 //   move(from, to)          the file moved (after every change is written)
@@ -211,6 +217,8 @@ struct Run {
     std::vector<RecipeInfo> recipes;
     std::string loading;  ///< the file being read, for RecipeInfo::from
     std::optional<sq::text::Pattern> piece;  ///< cpp.peg's `piece`, once a scope asks
+    /// Grammars read so far, by name, and where each came from (for errors).
+    std::map<std::string, std::pair<sq::text::PatternGrammar, std::string>, std::less<>> grammars;
 };
 
 Run& run_of(lua_State* L) { return *static_cast<Run*>(lua_touserdata(L, lua_upvalueindex(1))); }
@@ -354,40 +362,116 @@ std::vector<std::string> files_at(lua_State* L, Run& run, int index) {
     return out;
 }
 
+/// The person's own folder: $XDG_CONFIG_HOME/sqide, else ~/.config/sqide;
+/// empty when neither is set.
+std::filesystem::path person_folder() {
+    const char* config = std::getenv("XDG_CONFIG_HOME");
+    const char* home = std::getenv("HOME");
+    if (config != nullptr && *config != '\0') {
+        return std::filesystem::path(config) / "sqide";
+    }
+    if (home != nullptr && *home != '\0') {
+        return std::filesystem::path(home) / ".config" / "sqide";
+    }
+    return {};
+}
+
+/// A grammar file past this is refused: a grammar is a page, not a book.
+constexpr std::uintmax_t grammar_cap = 1U << 20U;
+
+/// The grammar `name`: the workspace's grammars/NAME.peg, else the
+/// person's, else the one sqedit ships; read once a run. A Lua error when
+/// there is none, or it does not load (its file, line and column).
+const std::pair<sq::text::PatternGrammar, std::string>& grammar_of(lua_State* L, Run& run, std::string_view name) {
+    if (auto at = run.grammars.find(name); at != run.grammars.end()) {
+        return at->second;
+    }
+    const bool plain = !name.empty() && std::ranges::all_of(name, [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' || c == '-';
+    });
+    if (!plain) {
+        luaL_error(L, "grammars: '%s' is not a grammar's name (letters, digits, _ and -)", std::string(name).c_str());
+    }
+    const std::string file = std::string(name) + ".peg";
+    std::string text;
+    std::string from;
+    std::error_code ec;
+    const std::filesystem::path person = person_folder();
+    for (const auto& [path, shown] :
+         {std::pair{run.root / "grammars" / file, "grammars/" + file},
+          std::pair{person.empty() ? std::filesystem::path() : person / "grammars" / file,
+                    person.empty() ? std::string() : (person / "grammars" / file).string()}}) {
+        if (path.empty() || !std::filesystem::is_regular_file(path, ec)) {
+            continue;
+        }
+        if (std::filesystem::file_size(path, ec) > grammar_cap) {
+            luaL_error(L, "%s: larger than a grammar may be (1 MB)", shown.c_str());
+        }
+        std::ifstream in(path, std::ios::binary);
+        if (!in) {
+            luaL_error(L, "%s: cannot read it", shown.c_str());
+        }
+        text = read_all(in);
+        from = shown;
+        break;
+    }
+    if (from.empty()) {
+        const auto shipped = std::ranges::find(shipped_grammars(), name, &ShippedGrammar::name);
+        if (shipped == shipped_grammars().end()) {
+            luaL_error(L, "grammars: no grammar '%s' (sqedit ships c, cpp, ini and json; yours go in grammars/%s)",
+                       std::string(name).c_str(), file.c_str());
+        }
+        text = std::string(shipped->text);
+        from = file + " (sqedit's)";
+    }
+    auto g = sq::text::load_pattern_grammar(file, text);
+    if (!g.has_value()) {
+        const sq::text::PatternPlace at = sq::text::pattern_place(g.error(), text);
+        luaL_error(L, "%s:%d:%d: %s", from.c_str(), static_cast<int>(at.line), static_cast<int>(at.column),
+                   g.error().what());
+    }
+    return run.grammars.emplace(std::string(name), std::pair{std::move(*g), std::move(from)}).first->second;
+}
+
+/// `source` compiled with the grammars named, or a Lua error that says
+/// where: the pattern's line and column, or the grammar file's.
+sq::text::Pattern compile_with(lua_State* L, Run& run, std::string_view source, std::span<const std::string> names) {
+    std::vector<sq::text::PatternGrammar> grammars;
+    std::vector<std::string> from;
+    for (const std::string& name : names) {
+        const auto& [g, shown] = grammar_of(L, run, name);
+        grammars.push_back(g);
+        from.push_back(shown);
+    }
+    auto p = sq::text::Pattern::compile(source, grammars);
+    if (!p.has_value()) {
+        const sq::text::PatternPlace at = sq::text::pattern_place(p.error(), source, grammars);
+        const std::string where = at.text == 0 ? std::string("pattern") : from.at(at.text - 1);
+        luaL_error(L, "%s:%d:%d: %s", where.c_str(), static_cast<int>(at.line), static_cast<int>(at.column),
+                   p.error().what());
+    }
+    return std::move(*p);
+}
+
 /// A pattern from a call's options (`literal`, `grammars`), or a Lua error.
-sq::text::Pattern pattern_of(lua_State* L, std::string_view source, bool literal, int options) {
+sq::text::Pattern pattern_of(lua_State* L, Run& run, std::string_view source, bool literal, int options) {
     if (literal) {
         return sq::text::Pattern::literal(source);
     }
-    std::vector<sq::text::PatternGrammar> grammars;
+    std::vector<std::string> names;
     if (lua_type(L, options) == LUA_TTABLE) {
         lua_getfield(L, options, "grammars");
         if (lua_type(L, -1) == LUA_TTABLE) {
             const auto n = luaL_len(L, -1);
             for (lua_Integer i = 1; i <= n; ++i) {
                 lua_geti(L, -1, i);
-                const std::string name = luaL_checkstring(L, -1);
+                names.emplace_back(luaL_checkstring(L, -1));
                 lua_pop(L, 1);
-                const auto shipped = std::ranges::find(shipped_grammars(), std::string_view(name),
-                                                       &ShippedGrammar::name);
-                if (shipped == shipped_grammars().end()) {
-                    luaL_error(L, "grammars: no grammar '%s' (c, cpp, ini, json)", name.c_str());
-                }
-                auto g = sq::text::load_pattern_grammar(name + ".peg", std::string(shipped->text));
-                if (!g.has_value()) {
-                    luaL_error(L, "%s.peg: %s", name.c_str(), g.error().what());
-                }
-                grammars.push_back(std::move(*g));
             }
         }
         lua_pop(L, 1);
     }
-    auto p = sq::text::Pattern::compile(source, grammars);
-    if (!p.has_value()) {
-        const sq::text::PatternPlace at = sq::text::pattern_place(p.error(), source, grammars);
-        luaL_error(L, "pattern:%d:%d: %s", static_cast<int>(at.line), static_cast<int>(at.column), p.error().what());
-    }
-    return std::move(*p);
+    return compile_with(L, run, source, names);
 }
 
 bool word_byte(char c) noexcept {
@@ -458,17 +542,13 @@ const std::vector<Piece>& pieces_of(lua_State* L, Run& run, std::string_view pat
         return *file.pieces;
     }
     if (!run.piece) {
-        const auto shipped = std::ranges::find(shipped_grammars(), std::string_view("cpp"), &ShippedGrammar::name);
-        auto g = sq::text::load_pattern_grammar("cpp.peg", std::string(shipped->text));
-        if (!g.has_value()) {
-            luaL_error(L, "cpp.peg: %s", g.error().what());
+        const auto& [cpp, from] = grammar_of(L, run, "cpp");
+        auto p = sq::text::Pattern::compile("piece", std::span(&cpp, 1));
+        if (!p.has_value() && p.error().code == sq::text::PatternErrorCode::NoSuchRule) {
+            luaL_error(L, "%s: scope reads C++ with a rule named piece, and this grammar has none", from.c_str());
         }
-        const sq::text::PatternGrammar grammars[] = {std::move(*g)};
-        auto p = sq::text::Pattern::compile("piece", grammars);
-        if (!p.has_value()) {
-            luaL_error(L, "cpp.peg: %s", p.error().what());
-        }
-        run.piece = std::move(*p);
+        const std::string names[] = {"cpp"};
+        run.piece = p.has_value() ? std::move(*p) : compile_with(L, run, "piece", names);
     }
     std::vector<Piece> out;
     const std::string_view text = file.now();
@@ -604,7 +684,7 @@ int l_sub(lua_State* L) {
     const std::string with_text = string_field(L, 1, "with", true);
     const bool word = flag_field(L, 1, "word");
     const Scope scope = scope_field(L, 1);
-    const sq::text::Pattern pattern = pattern_of(L, source, flag_field(L, 1, "literal"), 1);
+    const sq::text::Pattern pattern = pattern_of(L, run, source, flag_field(L, 1, "literal"), 1);
     auto with = sq::text::Replacement::compile(with_text);
     if (!with.has_value()) {
         const sq::text::TextPlace at = sq::text::text_place(with_text, with.error().at);
@@ -647,7 +727,7 @@ int l_match(lua_State* L) {
     const bool whole = flag_field(L, options, "whole");
     const bool word = flag_field(L, options, "word");
     const Scope scope = scope_field(L, options);
-    const sq::text::Pattern pattern = pattern_of(L, source, flag_field(L, options, "literal"), options);
+    const sq::text::Pattern pattern = pattern_of(L, run, source, flag_field(L, options, "literal"), options);
     const std::vector<std::string> paths = files_at(L, run, 2);
     lua_newtable(L);
     lua_Integer at = 0;
@@ -951,13 +1031,9 @@ RecipeResult<void> load_all(lua_State* L, Run& run) {
 
 std::vector<std::filesystem::path> recipe_files(const std::filesystem::path& root) {
     std::vector<std::filesystem::path> out;
-    const char* config = std::getenv("XDG_CONFIG_HOME");
-    const char* home = std::getenv("HOME");
-    std::filesystem::path person;
-    if (config != nullptr && *config != '\0') {
-        person = std::filesystem::path(config) / "sqide" / "refactors.lua";
-    } else if (home != nullptr && *home != '\0') {
-        person = std::filesystem::path(home) / ".config" / "sqide" / "refactors.lua";
+    std::filesystem::path person = person_folder();
+    if (!person.empty()) {
+        person /= "refactors.lua";
     }
     std::error_code ec;
     if (!person.empty() && std::filesystem::is_regular_file(person, ec)) {
