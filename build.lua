@@ -1,14 +1,15 @@
 -- build.lua: sqedit's own build, for sqmake.
 --
---   sqmake          build/sqedit, its library (libsqedit.a) and the tests' programs
---   sqmake test     the engine's tests, then tests/run_check.sh with build/sqedit
+--   sqmake          build/sqedit and its library (libsqedit.a)
+--   sqmake test     tests/run_check.sh with build/sqedit
 --   sqmake --debug  -O0 (build/debug)
 --
 -- The compiler is $CXX (and $CC): clang and libc++ 19 or later (23 is what
 -- sqterm and CI use), for `import std;`. Offline, and with no sed, grep or
 -- awk: sqedit is built before anything uses it (its design,
 -- "Bootstrapping"), by sqmake, which needs neither (tools/bootstrap.sh
--- there). sq.data (squared's JSON module) and yyjson are vendored.
+-- there). sq.data (squared's JSON module), sq.text (its patterns), sq.errors and
+-- yyjson are vendored.
 
 local opt = mode.debug and {"-O0", "-g"} or {"-O2", "-g"}
 toolchain.cxxflags = {"-std=c++23", "-stdlib=libc++", opt}
@@ -26,20 +27,21 @@ for _, f in ipairs(glob(sqd .. "/**/*.cppm")) do data_srcs[#data_srcs + 1] = f e
 for _, f in ipairs(glob(sqd .. "/src/*.cpp")) do data_srcs[#data_srcs + 1] = f end
 local data = library{name = "sqdata", srcs = data_srcs, flags = {"-w", yyjson}}
 
--- The library: what a tool that parses text links (sqedit.peg, and the
--- grammars sqedit ships, grammars/*.peg embedded).
-local lib = library{name = "sqedit", srcs = {"src/peg.cppm", "src/grammars.cppm"}, flags = warn}
+-- sq.text (squared's patterns, UTF-8 and places) and sq.errors, the error
+-- shape it uses (vendored: tools/vendor_squared_text.sh). Patterns are
+-- squared's, tested there (text/test/pattern_test.cpp); sqedit's own tests
+-- are its commands (tests/run_check.sh).
+local sqt = "third_party/squared-text"
+local text_srcs = {}
+for _, f in ipairs(glob(sqt .. "/**/*.cppm")) do text_srcs[#text_srcs + 1] = f end
+for _, f in ipairs(glob(sqt .. "/**/*.cpp")) do text_srcs[#text_srcs + 1] = f end
+local text = library{name = "sqtext", srcs = text_srcs, flags = {"-w"}}
 
-local bin = exe{name = "sqedit", srcs = {"tools/sqedit.cpp"}, deps = {lib, data}, flags = {warn, yyjson}}
+-- The library: the grammars sqedit ships, grammars/*.peg embedded.
+local lib = library{name = "sqedit", srcs = {"src/grammars.cppm"}, flags = warn}
 
-local tests = {}
-for _, src in ipairs(glob("tests/test_*.cpp")) do
-  tests[#tests + 1] = exe{name = src:match("([^/]+)%.cpp$"), srcs = {src}, deps = {lib}, flags = warn}
-end
+local bin = exe{name = "sqedit", srcs = {"tools/sqedit.cpp"}, deps = {lib, text, data}, flags = {warn, yyjson}}
 
-verb("test", {needs = {bin, tests}, call = function()
-  for _, t in ipairs(tests) do
-    if exec{t} ~= 0 then return 1 end
-  end
+verb("test", {needs = {bin}, call = function()
   return exec{"sh", "tests/run_check.sh", bin}
 end})

@@ -62,8 +62,9 @@ CXX=/path/to/clang++ sqmake test
 
 clang and libc++ 19 or later (23 is what sqterm and CI use), C++23 with
 `import std;`. Offline, and with no sed, grep or awk anywhere in the build:
-sqedit is built before anything uses it. The matching is a library
-(`sqedit.peg`, `build/libsqedit.a`); the command is a thin front end to it.
+sqedit is built before anything uses it. The matching is squared's
+(`sq.text`, vendored in `third_party/squared-text`), so sqedit and squared's
+apps read a pattern the same way; the command is a thin front end to it.
 
 The design, decided 2026-11-18, is in "sqedit: design".
 
