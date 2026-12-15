@@ -8,8 +8,8 @@
 -- sqterm and CI use), for `import std;`. Offline, and with no sed, grep or
 -- awk: sqedit is built before anything uses it (its design,
 -- "Bootstrapping"), by sqmake, which needs neither (tools/bootstrap.sh
--- there). sq.data (squared's JSON module), sq.text (its patterns), sq.errors and
--- yyjson are vendored.
+-- there). sq.data (squared's JSON module), sq.text (its patterns), sq.errors,
+-- yyjson and Lua 5.4 are vendored.
 
 local opt = mode.debug and {"-O0", "-g"} or {"-O2", "-g"}
 toolchain.cxxflags = {"-std=c++23", "-stdlib=libc++", opt}
@@ -37,8 +37,19 @@ for _, f in ipairs(glob(sqt .. "/**/*.cppm")) do text_srcs[#text_srcs + 1] = f e
 for _, f in ipairs(glob(sqt .. "/**/*.cpp")) do text_srcs[#text_srcs + 1] = f end
 local text = library{name = "sqtext", srcs = text_srcs, flags = {"-w"}}
 
--- The library: the grammars sqedit ships, grammars/*.peg embedded.
-local lib = library{name = "sqedit", srcs = {"src/grammars.cppm"}, flags = warn}
+-- Lua 5.4 (vendored, as sqmake vendors it), compiled as C++ so an error
+-- in a recipe unwinds through sqedit's frames: its own warnings left to it.
+local lua_srcs = {}
+for _, f in ipairs(glob("third_party/lua/*.c")) do
+  if not f:match("/luac?%.c$") then lua_srcs[#lua_srcs + 1] = f end
+end
+local lua = library{name = "lua", srcs = lua_srcs,
+                    flags = {"-x", "c++", "-std=c++23", "-stdlib=libc++", "-w", "-DLUA_USE_POSIX"}}
+
+-- The library: the grammars sqedit ships (grammars/*.peg embedded) and
+-- the refactor recipes (recipes/shipped.lua embedded, run by Lua).
+local lib = library{name = "sqedit", srcs = {"src/grammars.cppm", "src/recipes.cppm"}, deps = {lua, text},
+                    flags = {warn, "-Ithird_party/lua"}}
 
 local bin = exe{name = "sqedit", srcs = {"tools/sqedit.cpp"}, deps = {lib, text, data}, flags = {warn, yyjson}}
 
