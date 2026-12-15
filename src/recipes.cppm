@@ -640,10 +640,69 @@ void make_env(lua_State* L, Run& run) {
     lua_setfield(L, env, "os");
 }
 
-/// A Lua state of its own, closed when it goes.
+/// What one run may spend. The shipped recipes over all of squared (652
+/// files) peak at about 1.3 MB of Lua heap and 140 thousand VM steps (the
+/// matching is sq.text's, in C++, with its own step limit), so these leave
+/// hundreds of times that for real recipes and still stop a runaway one (a
+/// loop that never ends, a table that grows forever) in about a second,
+/// before it holds up sqIDE or the phone's memory.
+constexpr std::size_t lua_memory_cap = std::size_t{64} << 20;  // bytes
+constexpr std::uint64_t lua_step_cap = 100'000'000;            // VM instructions
+constexpr int lua_step_every = 10'000;                         // hook granularity
+
+/// What one Lua state has used, and what it may.
+struct Budget {
+    std::size_t used = 0;
+    std::size_t cap = lua_memory_cap;
+    std::uint64_t steps = 0;
+    std::uint64_t step_cap = lua_step_cap;
+};
+
+/// Lua's allocator, counted against the budget: past the cap, Lua is told
+/// there is no memory and raises "not enough memory" in the recipe.
+void* budget_alloc(void* ud, void* ptr, std::size_t old_size, std::size_t new_size) noexcept {
+    auto& b = *static_cast<Budget*>(ud);
+    const std::size_t had = ptr != nullptr ? old_size : 0;
+    if (new_size == 0) {
+        std::free(ptr);
+        b.used -= had;
+        return nullptr;
+    }
+    if (new_size > had && new_size - had > b.cap - b.used) {
+        return nullptr;
+    }
+    void* got = std::realloc(ptr, new_size);
+    if (got != nullptr) {
+        b.used = b.used - had + new_size;
+    }
+    return got;
+}
+
+/// Every lua_step_every steps: past the cap, the recipe stops. From then on
+/// the hook runs on every step, so a recipe that catches the error with
+/// pcall is stopped again at its very next instruction outside it.
+void step_hook(lua_State* L, lua_Debug*) {
+    Budget* b = nullptr;
+    lua_getallocf(L, reinterpret_cast<void**>(&b));
+    b->steps += lua_step_every;
+    if (b->steps > b->step_cap) {
+        lua_sethook(L, &step_hook, LUA_MASKCOUNT, 1);
+        luaL_where(L, 0);  // the recipe's own line, the one that was running
+        lua_pushfstring(L, "ran past %d million steps", static_cast<int>(b->step_cap / 1'000'000));
+        lua_concat(L, 2);
+        lua_error(L);
+    }
+}
+
+/// A Lua state of its own, on its own budget, closed when it goes.
 struct State {
-    lua_State* L = luaL_newstate();
-    State() = default;
+    Budget budget;
+    lua_State* L = nullptr;
+    State() : L(lua_newstate(&budget_alloc, &budget)) {
+        if (L != nullptr) {
+            lua_sethook(L, &step_hook, LUA_MASKCOUNT, lua_step_every);
+        }
+    }
     State(const State&) = delete;
     State& operator=(const State&) = delete;
     ~State() {
