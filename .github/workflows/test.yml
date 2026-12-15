@@ -1,6 +1,6 @@
 # Builds sqedit with clang and libc++ 23 (the SDK's toolchain, from
 # apt.llvm.org) and sqmake (bootstrapped from its source: no make), and runs
-# sqmake test: the engine's tests, then every command
+# sqmake test: every command
 # end to end, compared with sed and grep (installed here) where it replaces
 # them; then the same checks with neither on PATH, as on a phone without them.
 name: test

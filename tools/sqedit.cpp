@@ -17,13 +17,13 @@
 
 import std;
 import sq.data;
-import sqedit.peg;
+import sq.text;
 import sqedit.grammars;
 
 namespace {
 
-using sqedit::peg::Match;
-using sqedit::peg::Pattern;
+using Match = sq::text::PatternMatch;
+using sq::text::Pattern;
 
 constexpr std::string_view version = "0.2.0";
 
@@ -79,7 +79,7 @@ struct Options {
     bool only = false, count = false, quiet = false, invert = false, full_line = false, numbers = false;
     std::optional<std::size_t> expect;
     std::size_t wrap_lines = 1;
-    std::vector<sqedit::peg::Grammar> grammars;
+    std::vector<sq::text::PatternGrammar> grammars;
     std::vector<std::string> args;  ///< positional, after the command
 };
 
@@ -98,7 +98,7 @@ std::string read_file(const std::string& path) {
 
 std::string read_stdin() { return std::string(std::istreambuf_iterator<char>(std::cin), {}); }
 
-sqedit::peg::Grammar grammar(const std::string& name) {
+sq::text::PatternGrammar grammar(const std::string& name) {
     std::string text;
     std::string shown = name;
     const auto shipped = std::ranges::find(sqedit::shipped_grammars(), std::string_view(name), &sqedit::ShippedGrammar::name);
@@ -108,8 +108,11 @@ sqedit::peg::Grammar grammar(const std::string& name) {
     } else {
         text = read_file(name);
     }
-    auto g = sqedit::peg::load_grammar(shown, std::move(text));
-    if (!g) fail(describe(g.error()));
+    auto g = sq::text::load_pattern_grammar(shown, text);
+    if (!g.has_value()) {
+        const sq::text::PatternPlace at = sq::text::pattern_place(g.error(), text);
+        fail(std::format("{}:{}:{}: {}", shown, at.line, at.column, g.error().what()));
+    }
     return std::move(*g);
 }
 
@@ -164,19 +167,24 @@ Options parse(std::span<const std::string_view> args) {
 Pattern compile(const Options& o, std::string_view source, bool to_end = false) {
     if (o.literal) return Pattern::literal(source, {.to_end = to_end});
     auto p = Pattern::compile(source, o.grammars, {.to_end = to_end});
-    if (!p) fail(describe(p.error()));
+    if (!p.has_value()) {
+        // A compile error is in the pattern or in one of the grammars (-g).
+        const sq::text::PatternPlace at = sq::text::pattern_place(p.error(), source, o.grammars);
+        const std::string_view where = at.text == 0 ? std::string_view("pattern") : o.grammars[at.text - 1].name;
+        fail(std::format("{}:{}:{}: {}", where, at.line, at.column, p.error().what()));
+    }
     return std::move(*p);
 }
 
 std::optional<Match> find(const Pattern& p, std::string_view s, std::size_t from) {
     auto m = p.find(s, from);
-    if (!m) fail(describe(m.error()));
+    if (!m.has_value()) fail(std::format("pattern: {}", m.error().what()));
     return std::move(*m);
 }
 
 std::optional<Match> match_at(const Pattern& p, std::string_view s, std::size_t at) {
     auto m = p.match(s, at);
-    if (!m) fail(describe(m.error()));
+    if (!m.has_value()) fail(std::format("pattern: {}", m.error().what()));
     return std::move(*m);
 }
 
@@ -188,7 +196,7 @@ std::vector<Match> all_matches(const Pattern& p, std::string_view s) {
     while (at <= s.size()) {
         auto m = find(p, s, at);
         if (!m) break;
-        at = m->end > m->begin ? m->end : m->end + (m->end < s.size() ? sqedit::peg::decode(s, m->end).second : 1);
+        at = m->end > m->begin ? m->end : m->end + (m->end < s.size() ? sq::text::decode_utf8(s, m->end).second : 1);
         out.push_back(std::move(*m));
     }
     return out;
@@ -236,8 +244,8 @@ std::string join(const std::vector<std::string>& lines, bool final_newline) {
 
 bool valid_utf8(std::string_view s) {
     for (std::size_t i = 0; i < s.size();) {
-        const auto [cp, n] = sqedit::peg::decode(s, i);
-        if (cp == sqedit::peg::invalid_cp) return false;
+        const auto [cp, n] = sq::text::decode_utf8(s, i);
+        if (cp == sq::text::invalid_code_point) return false;
         i += n;
     }
     return true;
