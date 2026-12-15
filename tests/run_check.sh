@@ -178,6 +178,9 @@ same "pick -x: the last field" "192.168.1.5:37000" \
 err=$("$SQEDIT" match '"unclosed' classes.cpp 2>&1); st=$?
 same "a pattern error: status 2" 2 "$st"
 same "a pattern error: where" "sqedit: pattern:1:1: expected a closing quote" "$err"
+err=$(printf 'k=1\n' | "$SQEDIT" sub '{%a} "="' 'x{3}' 2>&1); st=$?
+same "a replacement error: status 2" 2 "$st"
+same "a replacement error: where" "sqedit: replacement:1:2: the replacement asks for a capture by a number the pattern does not have" "$err"
 status "no command" 2 "$SQEDIT" nothing
 status "an option that is not one" 2 "$SQEDIT" match --nothing '"x"' classes.cpp
 status "a file that is not there" 2 "$SQEDIT" match '"x"' absent.txt

@@ -274,46 +274,10 @@ std::vector<Input> inputs(const Options& o, std::span<const std::string> files) 
 
 void out(std::string_view s) { std::cout.write(s.data(), static_cast<std::streamsize>(s.size())); }
 
-/// A REPLACEMENT with its captures filled in.
-std::string replaced(std::string_view text, std::string_view subject, const Match& m) {
-    std::string r;
-    for (std::size_t i = 0; i < text.size(); ++i) {
-        const char c = text[i];
-        if ((c == '{' || c == '}') && i + 1 < text.size() && text[i + 1] == c) {
-            r += c;
-            ++i;
-            continue;
-        }
-        if (c == '\\' && i + 1 < text.size() && (text[i + 1] == 'n' || text[i + 1] == 't' || text[i + 1] == '\\')) {
-            r += text[i + 1] == 'n' ? '\n' : text[i + 1] == 't' ? '\t' : '\\';
-            ++i;
-            continue;
-        }
-        if (c == '}') fail("a '}' in the replacement that closes nothing (write }} for one)");
-        if (c != '{') {
-            r += c;
-            continue;
-        }
-        const std::size_t close = text.find('}', i);
-        if (close == std::string_view::npos) fail("a '{' in the replacement that is not closed (write {{ for one)");
-        const std::string_view name = text.substr(i + 1, close - i - 1);
-        i = close;
-        if (!name.empty() && std::ranges::all_of(name, [](char d) { return d >= '0' && d <= '9'; })) {
-            const std::size_t n = number("the replacement", name);
-            if (n == 0) {
-                r += subject.substr(m.begin, m.end - m.begin);
-            } else if (n <= m.captures.size()) {
-                r += m.captures[n - 1].value;
-            } else {
-                fail(std::format("the replacement asks for capture {{{}}}; the pattern has {}", n, m.captures.size()));
-            }
-            continue;
-        }
-        const auto* cap = m.named(name);
-        if (!cap) fail(std::format("the replacement asks for {{{}}}; the pattern has no capture of that name", name));
-        r += cap->value;
-    }
-    return r;
+/// A replacement's error, where it is: "replacement:1:4: what".
+[[noreturn]] void replacement_failed(const sq::text::PatternError& e, std::string_view text) {
+    const sq::text::TextPlace at = sq::text::text_place(text, e.at);
+    fail(std::format("replacement:{}:{}: {}", at.line, at.column, e.what()));
 }
 
 /// Writes `text` over `path`: beside it first, then renamed over it.
@@ -525,7 +489,9 @@ int cmd_lines(const Options& o) {
 int cmd_sub(const Options& o) {
     if (o.args.size() < 2) fail("sub needs a PATTERN and a REPLACEMENT");
     const Pattern p = compile(o, o.args[0], o.full_line);
-    const std::string_view replacement = o.args[1];
+    const std::string_view text = o.args[1];
+    auto replacement = sq::text::Replacement::compile(text);
+    if (!replacement.has_value()) replacement_failed(replacement.error(), text);
     const auto in = inputs(o, std::span(o.args).subspan(2));
     std::vector<std::string> changed;
     std::vector<std::size_t> counts;
@@ -534,7 +500,7 @@ int cmd_sub(const Options& o) {
         std::size_t at = 0;
         for (const Match& m : matches(o, p, s)) {
             r += s.substr(at, m.begin - at);
-            r += replaced(replacement, s, m);
+            if (auto made = replacement->expand(s, m, r); !made.has_value()) replacement_failed(made.error(), text);
             at = m.end;
             ++count;
         }
