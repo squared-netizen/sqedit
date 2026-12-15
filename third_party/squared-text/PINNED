@@ -1,6 +1,6 @@
 # squared's text and errors modules (sq.text, sq.errors), copied by tools/vendor_squared_text.sh.
 # Do not edit: change them in squared, then copy them again.
-from: squared 72bae8180f8575bad675dd9221f288e28cf6ae1f
+from: squared d6957b1d1377ff514757f9502f493e22f8dff4a2
 copied: 2026-12-15
 87ff2aa739c26be8f6d3fd688a80f877a610621a63e167d92ccf9fb2ce3408c7  ./errors/error.cppm
 0728acc9f7d312f1c99ae223fe419edc0dc5f8883d82ad6ed6ee773e17e1a5e2  ./errors/map_guard.cppm
