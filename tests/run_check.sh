@@ -216,6 +216,67 @@ same "call, another version: the code" "version" \
     "$(printf '{"sq":2,"command":"replace.plan"}' | "$SQEDIT" call | "$SQEDIT" json error.code)"
 status "call, a request that is not JSON" 2 sh -c "printf 'nope' | \"$SQEDIT\" call"
 
+# --- recipes: refactors in Lua -----------------------------------------------------
+mkdir -p ws/src/net ws/include/app
+printf 'export module app.net;\nimport std;\nexport int connect_to(int port);\n' > ws/src/net/socket.cppm
+printf 'module app.net;\nint connect_to(int port) { return port; }\n' > ws/src/net/socket_impl.cpp
+printf '#include "util.h"\n#include "app/config.h"\nimport app.net;\nint main() { return connect_to(80); }\n' > ws/src/main.cpp
+printf '#pragma once\ninline int clamp_it(int v) { return v; }\n' > ws/src/util.h
+printf '#pragma once\n#include "../../src/util.h"\n' > ws/include/app/config.h
+printf '#include "util.h"\nint f() { return connect_to(1); }\n' > ws/src/other.cpp
+same "recipe --list: sqedit's own" "file
+import
+module" "$(cd ws && "$SQEDIT" recipe --list | "$SQEDIT" pick -x '{[a-z]+} " " .*')"
+same "recipe module: the changes it plans" 'src/main.cpp:3:1: "import app.net" -> "import app.network"
+src/net/socket.cppm:1:1: "export module app.net" -> "export module app.network"
+src/net/socket_impl.cpp:1:1: "module app.net" -> "module app.network"' "$(cd ws && "$SQEDIT" recipe module app.net app.network)"
+same "recipe module: nothing written without --in-place" "export module app.net;" "$("$SQEDIT" lines 1 ws/src/net/socket.cppm)"
+status "recipe module --in-place" 0 sh -c "cd ws && \"$SQEDIT\" recipe module app.net app.network --in-place"
+same "recipe module --in-place: made" "export module app.network;|module app.network;|import app.network;" \
+    "$("$SQEDIT" lines 1 ws/src/net/socket.cppm)|$("$SQEDIT" lines 1 ws/src/net/socket_impl.cpp)|$("$SQEDIT" lines 3 ws/src/main.cpp)"
+status "recipe module, a module no file has" 1 sh -c "cd ws && \"$SQEDIT\" recipe module app.none x"
+status "recipe file --in-place" 0 sh -c "cd ws && \"$SQEDIT\" recipe file src/util.h src/base/util.h --in-place"
+same "recipe file: moved, and every include of it" '#include "base/util.h"|#include "base/util.h"|#include "../../src/base/util.h"|moved' \
+    "$("$SQEDIT" lines 1 ws/src/main.cpp)|$("$SQEDIT" lines 1 ws/src/other.cpp)|$("$SQEDIT" lines 2 ws/include/app/config.h)|$([ -f ws/src/base/util.h ] && [ ! -e ws/src/util.h ] && echo moved)"
+(cd ws && "$SQEDIT" recipe file include/app/config.h include/config.h --in-place >/dev/null)
+same "recipe file: an include folder's, and the moved file's own includes" '#include "config.h"|#include "../src/base/util.h"' \
+    "$("$SQEDIT" lines 2 ws/src/main.cpp)|$("$SQEDIT" lines 2 ws/include/config.h)"
+status "recipe file onto a file that is there" 1 sh -c "cd ws && \"$SQEDIT\" recipe file src/other.cpp src/main.cpp"
+same "recipe import: only where the name is used and not imported" 'src/other.cpp:2:1: "" -> "import app.network;\n"' \
+    "$(cd ws && "$SQEDIT" recipe import connect_to app.network)"
+{
+    printf 'recipe{name = "half", summary = "fails halfway", args = {}, run = function()\n'
+    printf '  sub{pattern = "%sint%s", with = "long", files = "**/*.cpp"}\n' "'" "'"
+    printf '  error("stopped", 0)\nend}\n'
+    printf 'recipe{name = "io", summary = "no io", args = {}, run = function() io.open("x") end}\n'
+    printf 'recipe{name = "outside", summary = "no ..", args = {}, run = function() read("../x") end}\n'
+    printf 'recipe{name = "module", summary = "the workspace%ss own", args = {"what"}, run = function(what)\n' "'"
+    printf '  insert("src/main.cpp", 1, "// " .. what)\nend}\n'
+} > ws/refactors.lua
+before=$(cat ws/src/main.cpp ws/src/other.cpp)
+err=$(cd ws && "$SQEDIT" recipe half --in-place 2>&1); st=$?
+same "a recipe that fails: why, status 1" "sqedit: recipe half: stopped|1" "$err|$st"
+same "a recipe that fails writes nothing" "$before" "$(cat ws/src/main.cpp ws/src/other.cpp)"
+status "a recipe has no io" 1 sh -c "cd ws && \"$SQEDIT\" recipe io"
+status "a recipe reads nothing outside the workspace" 1 sh -c "cd ws && \"$SQEDIT\" recipe outside"
+same "the workspace's recipe of a name wins" 'src/main.cpp:1:1: "" -> "// x\n"' "$(cd ws && "$SQEDIT" recipe module x)"
+status "a recipe given the wrong arguments" 2 sh -c "cd ws && \"$SQEDIT\" recipe module"
+status "no recipe of that name" 2 sh -c "cd ws && \"$SQEDIT\" recipe nothing"
+rm ws/refactors.lua
+out=$(printf '{"sq":1,"command":"recipe.plan","args":{"root":"ws","name":"import","args":["connect_to","app.network"]}}' | "$SQEDIT" call)
+same "call recipe.plan: the file, under root" "ws/src/other.cpp|1" \
+    "$(printf '%s' "$out" | "$SQEDIT" json result.files.0.path)|$(printf '%s' "$out" | "$SQEDIT" json result.count)"
+out=$(printf '{"sq":1,"command":"recipe.plan","args":{"root":"ws","name":"file","args":["src/other.cpp","lib/other.cpp"]}}' | "$SQEDIT" call)
+same "call recipe.plan: a move" "ws/src/other.cpp ws/lib/other.cpp" \
+    "$(printf '%s' "$out" | "$SQEDIT" json result.moves.0.from) $(printf '%s' "$out" | "$SQEDIT" json result.moves.0.to)"
+plan=$(printf '%s' "$out" | "$SQEDIT" json result)
+same "call replace.apply with moves" "ws/lib/other.cpp|moved" \
+    "$(printf '{"sq":1,"command":"replace.apply","args":%s}' "$plan" | "$SQEDIT" call | "$SQEDIT" json result.moves.0.to)|$([ -f ws/lib/other.cpp ] && [ ! -e ws/src/other.cpp ] && echo moved)"
+same "call recipe.list: by name" "file" \
+    "$(printf '{"sq":1,"command":"recipe.list","args":{"root":"ws"}}' | "$SQEDIT" call | "$SQEDIT" json result.recipes.0.name)"
+same "call recipe.plan, no recipe: the code" "no_recipe" \
+    "$(printf '{"sq":1,"command":"recipe.plan","args":{"root":"ws","name":"none"}}' | "$SQEDIT" call | "$SQEDIT" json error.code)"
+
 # --- errors ------------------------------------------------------------------------
 err=$("$SQEDIT" match '"unclosed' classes.cpp 2>&1); st=$?
 same "a pattern error: status 2" 2 "$st"

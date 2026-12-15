@@ -1,0 +1,784 @@
+// SPDX-License-Identifier: MIT
+//
+// sqedit.recipes: refactors written in Lua. A recipe is a named function in
+// a refactors.lua (the workspace's, the person's in ~/.config/sqide, or one
+// sqedit ships); run, it plans changes to the workspace's files, and nothing
+// is written: the plan is shown, then made all or none (replace.apply).
+//
+//   recipe{name = "module", summary = "...", args = {"old", "new"},
+//          run = function(old, new) ... end}
+//
+// A recipe's file runs sandboxed, as the SDK's rule for Lua says: Lua's
+// string, table, math and utf8, os.getenv, and sqedit's API, nothing else:
+//
+//   files(glob, ...)        the workspace's files matching any glob (* and ?
+//                           in a name, ** across folders), sorted; not under
+//                           a folder that starts with '.', nor build/
+//   read(path)              a file's text as the plan has made it so far, or
+//                           nil when there is none (paths are the
+//                           workspace's: relative, no ..)
+//   sub{pattern=, with=, files=, whole=, literal=, word=, grammars=}
+//                           every match replaced (sqedit sub's patterns and
+//                           replacements); `files` a glob, or a list of
+//                           paths and globs; `word`:
+//                           only matches that are whole words; how many
+//   match(pattern, files [, {whole=, literal=, word=}])
+//                           every match: {path=, line=, column=, text=,
+//                           [1]=, [name]= (its captures)}
+//   insert(path, line, text) a line put before `line` (1-based; one past
+//                           the last puts it at the end)
+//   move(from, to)          the file moved (after every change is written)
+//   quote(text)             `text` as a pattern's literal ('...')
+//
+// Steps over the same file compose: each sees what the steps before made,
+// and the plan holds them as changes to the file as it is on the disk.
+
+module;
+
+#include "lauxlib.h"
+#include "lua.h"
+#include "lualib.h"
+
+export module sqedit.recipes;
+
+import std;
+import sq.text;
+import sqedit.grammars;
+
+namespace {
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wc23-extensions"
+constexpr char shipped_text[] = {
+#embed "../recipes/shipped.lua"
+};
+#pragma clang diagnostic pop
+
+}  // namespace
+
+export namespace sqedit {
+
+/// What a recipe is, as listed.
+struct RecipeInfo {
+    std::string name;
+    std::string summary;
+    std::vector<std::string> args;
+    std::string from;  ///< the file it came from ("shipped" for sqedit's own)
+};
+
+/// A file's changes, as planned: over `text`, the file as read. Paths
+/// here are the workspace's (relative to its root, '/' between parts).
+struct RecipeFile {
+    std::string path;
+    std::string text;
+    std::vector<sq::text::TextChange> changes;
+};
+
+/// A file moved, once every change is made (a moved file's changes are
+/// planned under its old path).
+struct RecipeMove {
+    std::string from, to;
+};
+
+struct RecipePlan {
+    std::vector<RecipeFile> files;  ///< only those that change
+    std::vector<RecipeMove> moves;
+};
+
+/// Why recipes could not be listed or run: "recipe" (its Lua failed),
+/// "no_recipe" (none by that name), "args" (not the arguments it takes).
+struct RecipeError {
+    std::string code;
+    std::string message;
+};
+
+template <class T>
+using RecipeResult = std::expected<T, RecipeError>;
+
+/// The recipe files read for `root`: sqedit's, the person's, the
+/// workspace's (a later one's recipe of the same name wins).
+[[nodiscard]] std::vector<std::filesystem::path> recipe_files(const std::filesystem::path& root);
+
+[[nodiscard]] RecipeResult<std::vector<RecipeInfo>> list_recipes(const std::filesystem::path& root);
+
+[[nodiscard]] RecipeResult<RecipePlan> plan_recipe(const std::filesystem::path& root, std::string_view name,
+                                                   std::span<const std::string> args);
+
+/// `name` matched against `glob`: * and ? within a name, ** across folders.
+[[nodiscard]] bool glob_matches(std::string_view glob, std::string_view name) noexcept;
+
+}  // namespace sqedit
+
+namespace sqedit {
+
+bool glob_matches(std::string_view glob, std::string_view name) noexcept {
+    if (glob.empty()) {
+        return name.empty();
+    }
+    if (glob.starts_with("**")) {
+        std::string_view rest = glob.substr(2);
+        if (rest.starts_with('/')) {
+            // "**/x": x here, or under any folder.
+            rest.remove_prefix(1);
+            if (glob_matches(rest, name)) {
+                return true;
+            }
+            for (std::size_t i = 0; i < name.size(); ++i) {
+                if (name[i] == '/' && glob_matches(rest, name.substr(i + 1))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        for (std::size_t i = 0; i <= name.size(); ++i) {
+            if (glob_matches(rest, name.substr(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (glob[0] == '*') {
+        for (std::size_t i = 0; i <= name.size(); ++i) {
+            if (glob_matches(glob.substr(1), name.substr(i))) {
+                return true;
+            }
+            if (i < name.size() && name[i] == '/') {
+                return false;
+            }
+        }
+        return false;
+    }
+    if (name.empty()) {
+        return false;
+    }
+    if (glob[0] == '?' ? name[0] != '/' : glob[0] == name[0]) {
+        return glob_matches(glob.substr(1), name.substr(1));
+    }
+    return false;
+}
+
+namespace {
+
+/// A file of the workspace as a run has made it so far.
+struct Open {
+    std::string text;     ///< as read
+    std::string now;      ///< with the changes made
+    std::vector<sq::text::TextChange> changes;  ///< over `text`
+};
+
+/// One run's state: the workspace, its files read so far, the recipes defined.
+struct Run {
+    std::filesystem::path root;
+    std::map<std::string, Open, std::less<>> open;
+    std::vector<RecipeMove> moves;
+    std::vector<std::string> all_files;  ///< filled on first use
+    bool listed = false;
+    std::vector<RecipeInfo> recipes;
+    std::string loading;  ///< the file being read, for RecipeInfo::from
+};
+
+Run& run_of(lua_State* L) { return *static_cast<Run*>(lua_touserdata(L, lua_upvalueindex(1))); }
+
+std::filesystem::path path_in(const Run& run, std::string_view path) { return run.root / std::filesystem::path(path); }
+
+/// Whether `path` names a file inside the workspace: relative, no "..".
+bool inside(std::string_view path) {
+    const std::filesystem::path p(path);
+    if (path.empty() || p.is_absolute()) {
+        return false;
+    }
+    return std::ranges::none_of(p, [](const std::filesystem::path& part) { return part == ".."; });
+}
+
+/// A workspace path as the plan keeps it: "a/./b" and "./a/b" are "a/b".
+std::string tidy(std::string_view path) { return std::filesystem::path(path).lexically_normal().generic_string(); }
+
+/// The file `path` (relative to the workspace), read once; nullptr when it
+/// cannot be.
+Open* open_file(Run& run, std::string_view given) {
+    if (!inside(given)) {
+        return nullptr;
+    }
+    const std::string path = tidy(given);  // "./a" and "a" are one file
+    if (auto at = run.open.find(path); at != run.open.end()) {
+        return &at->second;
+    }
+    std::ifstream in(path_in(run, path), std::ios::binary);
+    if (!in) {
+        return nullptr;
+    }
+    std::string text(std::istreambuf_iterator<char>(in), {});
+    Open o{.text = text, .now = std::move(text), .changes = {}};
+    return &run.open.emplace(path, std::move(o)).first->second;
+}
+
+const std::vector<std::string>& workspace_files(Run& run) {
+    if (run.listed) {
+        return run.all_files;
+    }
+    run.listed = true;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator(run.root, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (it->is_directory(ec)) {
+            if (name.starts_with('.') || (it.depth() == 0 && name == "build")) {
+                it.disable_recursion_pending();
+            }
+            continue;
+        }
+        if (it->is_regular_file(ec)) {
+            run.all_files.push_back(fs::relative(it->path(), run.root, ec).generic_string());
+        }
+    }
+    std::ranges::sort(run.all_files);
+    return run.all_files;
+}
+
+/// `later` (over the file's text now) made, and kept with the changes before.
+void change(lua_State* L, Open& file, std::vector<sq::text::TextChange> later) {
+    if (later.empty()) {
+        return;
+    }
+    auto composed = sq::text::compose_changes(file.text, file.changes, later);
+    if (!composed.has_value()) {
+        luaL_error(L, "%s", composed.error().what());
+    }
+    auto made = sq::text::apply_changes(file.now, sq::text::stamp_of(file.now), later);
+    if (!made.has_value()) {
+        luaL_error(L, "%s", made.error().what());
+    }
+    file.changes = std::move(*composed);
+    file.now = std::move(*made);
+}
+
+std::string string_field(lua_State* L, int table, const char* key, bool required) {
+    lua_getfield(L, table, key);
+    std::string out;
+    if (lua_isstring(L, -1) != 0) {
+        std::size_t n = 0;
+        const char* s = lua_tolstring(L, -1, &n);
+        out.assign(s, n);
+    } else if (required || !lua_isnil(L, -1)) {
+        luaL_error(L, "'%s' must be a string", key);
+    }
+    lua_pop(L, 1);
+    return out;
+}
+
+bool flag_field(lua_State* L, int table, const char* key) {
+    if (lua_type(L, table) != LUA_TTABLE) {
+        return false;
+    }
+    lua_getfield(L, table, key);
+    const bool on = lua_toboolean(L, -1) != 0;
+    lua_pop(L, 1);
+    return on;
+}
+
+/// The files a call names at `index`: a glob, or a list of paths.
+std::vector<std::string> files_at(lua_State* L, Run& run, int index) {
+    // A glob, or a list of paths and globs (an entry with * or ? is one).
+    std::vector<std::string> given;
+    if (lua_type(L, index) == LUA_TSTRING) {
+        given.emplace_back(lua_tostring(L, index));
+    } else if (lua_type(L, index) == LUA_TTABLE) {
+        const auto n = luaL_len(L, index);
+        for (lua_Integer i = 1; i <= n; ++i) {
+            lua_geti(L, index, i);
+            if (lua_type(L, -1) != LUA_TSTRING) {
+                luaL_error(L, "files: a list of paths and globs, each a string");
+            }
+            given.emplace_back(lua_tostring(L, -1));
+            lua_pop(L, 1);
+        }
+    } else {
+        luaL_error(L, "files: a glob, or a list of paths and globs");
+    }
+    std::vector<std::string> out;
+    std::vector<std::string_view> globs;
+    for (const std::string& g : given) {
+        if (g.find_first_of("*?") != std::string::npos) {
+            globs.emplace_back(g);
+        } else {
+            out.push_back(tidy(g));
+        }
+    }
+    if (!globs.empty()) {
+        for (const std::string& f : workspace_files(run)) {
+            if (std::ranges::any_of(globs, [&](std::string_view g) { return glob_matches(g, f); })) {
+                out.push_back(f);
+            }
+        }
+    }
+    std::ranges::sort(out);
+    const auto [first, last] = std::ranges::unique(out);
+    out.erase(first, last);
+    return out;
+}
+
+/// A pattern from a call's options (`literal`, `grammars`), or a Lua error.
+sq::text::Pattern pattern_of(lua_State* L, std::string_view source, bool literal, int options) {
+    if (literal) {
+        return sq::text::Pattern::literal(source);
+    }
+    std::vector<sq::text::PatternGrammar> grammars;
+    if (lua_type(L, options) == LUA_TTABLE) {
+        lua_getfield(L, options, "grammars");
+        if (lua_type(L, -1) == LUA_TTABLE) {
+            const auto n = luaL_len(L, -1);
+            for (lua_Integer i = 1; i <= n; ++i) {
+                lua_geti(L, -1, i);
+                const std::string name = luaL_checkstring(L, -1);
+                lua_pop(L, 1);
+                const auto shipped = std::ranges::find(shipped_grammars(), std::string_view(name),
+                                                       &ShippedGrammar::name);
+                if (shipped == shipped_grammars().end()) {
+                    luaL_error(L, "grammars: no grammar '%s' (c, ini, json)", name.c_str());
+                }
+                auto g = sq::text::load_pattern_grammar(name + ".peg", std::string(shipped->text));
+                if (!g.has_value()) {
+                    luaL_error(L, "%s.peg: %s", name.c_str(), g.error().what());
+                }
+                grammars.push_back(std::move(*g));
+            }
+        }
+        lua_pop(L, 1);
+    }
+    auto p = sq::text::Pattern::compile(source, grammars);
+    if (!p.has_value()) {
+        const sq::text::PatternPlace at = sq::text::pattern_place(p.error(), source, grammars);
+        luaL_error(L, "pattern:%d:%d: %s", static_cast<int>(at.line), static_cast<int>(at.column), p.error().what());
+    }
+    return std::move(*p);
+}
+
+bool word_byte(char c) noexcept {
+    return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' || (static_cast<unsigned char>(c) & 0x80U) != 0;
+}
+
+/// Whether [begin, end) of `text` is a whole word: no word character
+/// right before it or right after.
+bool whole_word(std::string_view text, std::uint64_t begin, std::uint64_t end) noexcept {
+    return (begin == 0 || !word_byte(text[begin - 1])) && (end >= text.size() || !word_byte(text[end]));
+}
+
+// ---- the API ---------------------------------------------------------------
+
+int l_recipe(lua_State* L) {
+    Run& run = run_of(L);
+    luaL_checktype(L, 1, LUA_TTABLE);
+    RecipeInfo info{.name = string_field(L, 1, "name", true),
+                    .summary = string_field(L, 1, "summary", false),
+                    .args = {},
+                    .from = run.loading};
+    if (info.name.empty()) {
+        luaL_error(L, "recipe: a name");
+    }
+    lua_getfield(L, 1, "run");
+    if (lua_type(L, -1) != LUA_TFUNCTION) {
+        luaL_error(L, "recipe %s: run must be a function", info.name.c_str());
+    }
+    lua_pop(L, 1);
+    lua_getfield(L, 1, "args");
+    if (lua_type(L, -1) == LUA_TTABLE) {
+        const auto n = luaL_len(L, -1);
+        for (lua_Integer i = 1; i <= n; ++i) {
+            lua_geti(L, -1, i);
+            info.args.emplace_back(luaL_checkstring(L, -1));
+            lua_pop(L, 1);
+        }
+    }
+    lua_pop(L, 1);
+    // Kept in the registry's table of recipes, by name: a later file's wins.
+    lua_getfield(L, LUA_REGISTRYINDEX, "sqedit.recipes");
+    lua_pushvalue(L, 1);
+    lua_setfield(L, -2, info.name.c_str());
+    lua_pop(L, 1);
+    std::erase_if(run.recipes, [&](const RecipeInfo& r) { return r.name == info.name; });
+    run.recipes.push_back(std::move(info));
+    return 0;
+}
+
+int l_files(lua_State* L) {
+    Run& run = run_of(L);
+    const int n = lua_gettop(L);
+    lua_newtable(L);
+    lua_Integer at = 0;
+    for (const std::string& f : workspace_files(run)) {
+        for (int i = 1; i <= n; ++i) {
+            if (glob_matches(luaL_checkstring(L, i), f)) {
+                lua_pushlstring(L, f.data(), f.size());
+                lua_seti(L, -2, ++at);
+                break;
+            }
+        }
+    }
+    return 1;
+}
+
+int l_read(lua_State* L) {
+    Run& run = run_of(L);
+    const char* path = luaL_checkstring(L, 1);
+    if (!inside(path)) {
+        luaL_error(L, "%s: not a path inside the workspace (relative, no ..)", path);
+    }
+    const Open* file = open_file(run, path);
+    if (file == nullptr) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_pushlstring(L, file->now.data(), file->now.size());
+    return 1;
+}
+
+int l_sub(lua_State* L) {
+    Run& run = run_of(L);
+    luaL_checktype(L, 1, LUA_TTABLE);
+    const std::string source = string_field(L, 1, "pattern", true);
+    const std::string with_text = string_field(L, 1, "with", true);
+    const bool word = flag_field(L, 1, "word");
+    const sq::text::Pattern pattern = pattern_of(L, source, flag_field(L, 1, "literal"), 1);
+    auto with = sq::text::Replacement::compile(with_text);
+    if (!with.has_value()) {
+        const sq::text::TextPlace at = sq::text::text_place(with_text, with.error().at);
+        luaL_error(L, "replacement:%d:%d: %s", static_cast<int>(at.line), static_cast<int>(at.column),
+                   with.error().what());
+    }
+    lua_getfield(L, 1, "files");
+    const std::vector<std::string> paths = files_at(L, run, lua_gettop(L));
+    lua_pop(L, 1);
+    lua_Integer count = 0;
+    for (const std::string& path : paths) {
+        Open* file = open_file(run, path);
+        if (file == nullptr) {
+            luaL_error(L, "%s: cannot read it", path.c_str());
+        }
+        auto planned = sq::text::plan_changes(file->now, pattern, *with, {.whole = flag_field(L, 1, "whole")});
+        if (!planned.has_value()) {
+            luaL_error(L, "%s: %s", path.c_str(), planned.error().what());
+        }
+        if (word) {
+            std::erase_if(*planned, [&](const sq::text::TextChange& c) { return !whole_word(file->now, c.begin, c.end); });
+        }
+        count += static_cast<lua_Integer>(planned->size());
+        change(L, *file, std::move(*planned));
+    }
+    lua_pushinteger(L, count);
+    return 1;
+}
+
+int l_match(lua_State* L) {
+    Run& run = run_of(L);
+    const std::string source = luaL_checkstring(L, 1);
+    const int options = 3;
+    const bool whole = flag_field(L, options, "whole");
+    const bool word = flag_field(L, options, "word");
+    const sq::text::Pattern pattern = pattern_of(L, source, flag_field(L, options, "literal"), options);
+    const std::vector<std::string> paths = files_at(L, run, 2);
+    lua_newtable(L);
+    lua_Integer at = 0;
+    for (const std::string& path : paths) {
+        Open* file = open_file(run, path);
+        if (file == nullptr) {
+            luaL_error(L, "%s: cannot read it", path.c_str());
+        }
+        const std::string_view text = file->now;
+        // By line (each line its own subject), or the whole text.
+        std::vector<std::pair<std::size_t, std::size_t>> subjects;  // begin, size
+        if (whole) {
+            subjects.emplace_back(0, text.size());
+        } else {
+            for (std::size_t from = 0; from <= text.size();) {
+                const std::size_t nl = text.find('\n', from);
+                const std::size_t to = nl == std::string_view::npos ? text.size() : nl;
+                subjects.emplace_back(from, to - from);
+                if (nl == std::string_view::npos) {
+                    break;
+                }
+                from = nl + 1;
+            }
+        }
+        for (const auto& [base, size] : subjects) {
+            const std::string_view subject = text.substr(base, size);
+            for (std::size_t from = 0; from <= subject.size();) {
+                auto m = pattern.find(subject, from);
+                if (!m.has_value()) {
+                    luaL_error(L, "%s: %s", path.c_str(), m.error().what());
+                }
+                if (!m->has_value()) {
+                    break;
+                }
+                const sq::text::PatternMatch& found = **m;
+                from = found.end > found.begin ? found.end : found.end + 1;
+                if (found.end == found.begin ||
+                    (word && !whole_word(text, base + found.begin, base + found.end))) {
+                    continue;
+                }
+                const sq::text::TextPlace place = sq::text::text_place(text, base + found.begin);
+                lua_newtable(L);
+                lua_pushlstring(L, path.data(), path.size());
+                lua_setfield(L, -2, "path");
+                lua_pushinteger(L, static_cast<lua_Integer>(place.line));
+                lua_setfield(L, -2, "line");
+                lua_pushinteger(L, static_cast<lua_Integer>(place.column));
+                lua_setfield(L, -2, "column");
+                const std::string_view matched = subject.substr(found.begin, found.end - found.begin);
+                lua_pushlstring(L, matched.data(), matched.size());
+                lua_setfield(L, -2, "text");
+                lua_Integer number = 0;
+                for (const sq::text::PatternCapture& c : found.captures) {
+                    lua_pushlstring(L, c.value.data(), c.value.size());
+                    if (!c.name.empty()) {
+                        lua_setfield(L, -2, std::string(c.name).c_str());
+                    } else {
+                        lua_seti(L, -2, ++number);
+                    }
+                }
+                lua_seti(L, -2, ++at);
+            }
+        }
+    }
+    return 1;
+}
+
+int l_insert(lua_State* L) {
+    Run& run = run_of(L);
+    const std::string path = luaL_checkstring(L, 1);
+    const lua_Integer line = luaL_checkinteger(L, 2);
+    std::size_t n = 0;
+    const char* s = luaL_checklstring(L, 3, &n);
+    Open* file = open_file(run, path);
+    if (file == nullptr) {
+        luaL_error(L, "%s: cannot read it", path.c_str());
+    }
+    const std::string_view text = file->now;
+    std::size_t at = 0;
+    for (lua_Integer l = 1; l < line; ++l) {
+        const std::size_t nl = text.find('\n', at);
+        if (nl == std::string_view::npos) {
+            if (l + 1 == line || text.empty()) {
+                at = text.size();
+                break;
+            }
+            luaL_error(L, "%s: no line %d", path.c_str(), static_cast<int>(line));
+        }
+        at = nl + 1;
+    }
+    if (line < 1) {
+        luaL_error(L, "%s: no line %d", path.c_str(), static_cast<int>(line));
+    }
+    std::string put(s, n);
+    if (at == text.size() && !text.empty() && !text.ends_with('\n')) {
+        put.insert(put.begin(), '\n');  // after a last line with no newline
+    }
+    put += '\n';
+    change(L, *file, {sq::text::TextChange{.begin = at, .end = at, .text = std::move(put)}});
+    return 0;
+}
+
+int l_move(lua_State* L) {
+    Run& run = run_of(L);
+    const std::string from = luaL_checkstring(L, 1);
+    const std::string to = luaL_checkstring(L, 2);
+    if (!inside(from) || !inside(to)) {
+        luaL_error(L, "move: paths inside the workspace (relative, no ..)");
+    }
+    run.moves.push_back({tidy(from), tidy(to)});
+    return 0;
+}
+
+int l_quote(lua_State* L) {
+    std::size_t n = 0;
+    const char* s = luaL_checklstring(L, 1, &n);
+    // A literal in single quotes; a quote in it written as its own literal.
+    std::string out = "'";
+    for (std::size_t i = 0; i < n; ++i) {
+        if (s[i] == '\'') {
+            out += "' \"'\" '";
+        } else {
+            out += s[i];
+        }
+    }
+    out += "'";
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
+/// The sandbox: Lua's safe libraries and the API, in a table of its own.
+void make_env(lua_State* L, Run& run) {
+    lua_newtable(L);
+    const int env = lua_gettop(L);
+    const auto api = [&](const char* name, lua_CFunction f) {
+        lua_pushlightuserdata(L, &run);
+        lua_pushcclosure(L, f, 1);
+        lua_setfield(L, env, name);
+    };
+    api("recipe", &l_recipe);
+    api("files", &l_files);
+    api("read", &l_read);
+    api("sub", &l_sub);
+    api("match", &l_match);
+    api("insert", &l_insert);
+    api("move", &l_move);
+    api("quote", &l_quote);
+    for (const char* lib : {"string", "table", "math", "utf8"}) {
+        lua_getglobal(L, lib);
+        lua_setfield(L, env, lib);
+    }
+    for (const char* f : {"ipairs", "pairs", "next", "type", "tostring", "tonumber", "error", "assert", "select",
+                          "pcall", "rawget", "rawset", "rawequal", "rawlen", "setmetatable", "getmetatable"}) {
+        lua_getglobal(L, f);
+        lua_setfield(L, env, f);
+    }
+    lua_newtable(L);
+    lua_getglobal(L, "os");
+    lua_getfield(L, -1, "getenv");
+    lua_setfield(L, -3, "getenv");
+    lua_pop(L, 1);
+    lua_setfield(L, env, "os");
+}
+
+/// A Lua state of its own, closed when it goes.
+struct State {
+    lua_State* L = luaL_newstate();
+    State() = default;
+    State(const State&) = delete;
+    State& operator=(const State&) = delete;
+    ~State() {
+        if (L != nullptr) {
+            lua_close(L);
+        }
+    }
+};
+
+/// Every recipe file run in `run`'s environment (left on the stack).
+RecipeResult<void> load_all(lua_State* L, Run& run) {
+    if (L == nullptr) {
+        return std::unexpected(RecipeError{"recipe", "no memory for Lua"});
+    }
+    for (const char* lib : {LUA_STRLIBNAME, LUA_TABLIBNAME, LUA_MATHLIBNAME, LUA_UTF8LIBNAME, LUA_OSLIBNAME}) {
+        const auto open = std::string_view(lib) == LUA_STRLIBNAME    ? &luaopen_string
+                          : std::string_view(lib) == LUA_TABLIBNAME  ? &luaopen_table
+                          : std::string_view(lib) == LUA_MATHLIBNAME ? &luaopen_math
+                          : std::string_view(lib) == LUA_UTF8LIBNAME ? &luaopen_utf8
+                                                                     : &luaopen_os;
+        luaL_requiref(L, lib, open, 1);
+        lua_pop(L, 1);
+    }
+    luaL_requiref(L, LUA_GNAME, &luaopen_base, 1);
+    lua_pop(L, 1);
+    lua_newtable(L);
+    lua_setfield(L, LUA_REGISTRYINDEX, "sqedit.recipes");
+    make_env(L, run);
+    const int env = lua_gettop(L);
+    const auto load = [&](std::string_view code, const std::string& name) -> RecipeResult<void> {
+        run.loading = name;
+        const std::string chunk = "@" + name;
+        if (luaL_loadbufferx(L, code.data(), code.size(), chunk.c_str(), "t") != LUA_OK) {
+            std::string why = lua_tostring(L, -1);
+            lua_settop(L, env);
+            return std::unexpected(RecipeError{"recipe", std::move(why)});
+        }
+        lua_pushvalue(L, env);
+        lua_setupvalue(L, -2, 1);  // _ENV
+        if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
+            std::string why = lua_tostring(L, -1) != nullptr ? lua_tostring(L, -1) : "an error";
+            lua_settop(L, env);
+            return std::unexpected(RecipeError{"recipe", std::move(why)});
+        }
+        return {};
+    };
+    if (auto done = load({shipped_text, sizeof shipped_text}, "shipped"); !done.has_value()) {
+        return done;
+    }
+    for (const std::filesystem::path& file : recipe_files(run.root)) {
+        std::ifstream in(file, std::ios::binary);
+        if (!in) {
+            continue;
+        }
+        const std::string text(std::istreambuf_iterator<char>(in), {});
+        if (auto done = load(text, file.string()); !done.has_value()) {
+            return done;
+        }
+    }
+    return {};
+}
+
+}  // namespace
+
+std::vector<std::filesystem::path> recipe_files(const std::filesystem::path& root) {
+    std::vector<std::filesystem::path> out;
+    const char* config = std::getenv("XDG_CONFIG_HOME");
+    const char* home = std::getenv("HOME");
+    std::filesystem::path person;
+    if (config != nullptr && *config != '\0') {
+        person = std::filesystem::path(config) / "sqide" / "refactors.lua";
+    } else if (home != nullptr && *home != '\0') {
+        person = std::filesystem::path(home) / ".config" / "sqide" / "refactors.lua";
+    }
+    std::error_code ec;
+    if (!person.empty() && std::filesystem::is_regular_file(person, ec)) {
+        out.push_back(person);
+    }
+    if (const auto own = root / "refactors.lua"; std::filesystem::is_regular_file(own, ec)) {
+        out.push_back(own);
+    }
+    return out;
+}
+
+RecipeResult<std::vector<RecipeInfo>> list_recipes(const std::filesystem::path& root) {
+    State state;
+    Run run{.root = root};
+    if (auto done = load_all(state.L, run); !done.has_value()) {
+        return std::unexpected(done.error());
+    }
+    std::ranges::sort(run.recipes, {}, &RecipeInfo::name);
+    return std::move(run.recipes);
+}
+
+RecipeResult<RecipePlan> plan_recipe(const std::filesystem::path& root, std::string_view name,
+                                     std::span<const std::string> args) {
+    State state;
+    Run run{.root = root};
+    lua_State* L = state.L;
+    if (auto done = load_all(L, run); !done.has_value()) {
+        return std::unexpected(done.error());
+    }
+    const auto info = std::ranges::find(run.recipes, name, &RecipeInfo::name);
+    if (info == run.recipes.end()) {
+        return std::unexpected(RecipeError{"no_recipe", std::format("no recipe '{}'", name)});
+    }
+    if (args.size() != info->args.size()) {
+        std::string wanted;
+        for (const std::string& a : info->args) {
+            wanted += std::format(" {}", a);
+        }
+        return std::unexpected(RecipeError{
+            "args", std::format("recipe {} takes {} arguments:{}", name, info->args.size(), wanted)});
+    }
+    lua_getfield(L, LUA_REGISTRYINDEX, "sqedit.recipes");
+    lua_getfield(L, -1, std::string(name).c_str());
+    lua_getfield(L, -1, "run");
+    for (const std::string& a : args) {
+        lua_pushlstring(L, a.data(), a.size());
+    }
+    if (lua_pcall(L, static_cast<int>(args.size()), 0, 0) != LUA_OK) {
+        std::string why = lua_tostring(L, -1) != nullptr ? lua_tostring(L, -1) : "an error";
+        return std::unexpected(RecipeError{"recipe", std::format("recipe {}: {}", name, why)});
+    }
+    RecipePlan plan;
+    for (auto& [path, file] : run.open) {
+        if (!file.changes.empty()) {
+            plan.files.push_back({.path = path, .text = std::move(file.text),
+                                  .changes = std::move(file.changes)});
+        }
+    }
+    for (RecipeMove& m : run.moves) {
+        plan.moves.push_back(std::move(m));
+    }
+    return plan;
+}
+
+}  // namespace sqedit

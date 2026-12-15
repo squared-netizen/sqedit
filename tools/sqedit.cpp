@@ -9,7 +9,9 @@
 //   sqedit sub PATTERN REPLACEMENT [FILE...]  every match replaced
 //   sqedit wrap PATTERN BEFORE AFTER [FILE...] a line (or --lines N) wrapped
 //   sqedit json PATH [FILE]                   a value from JSON, by a dotted path
-//   sqedit call < request.json                replace.plan, replace.apply (JSON)
+//   sqedit recipe NAME ARGS...                a refactor recipe (Lua) run
+//   sqedit call < request.json                replace.plan, replace.apply,
+//                                             recipe.list, recipe.plan (JSON)
 //
 // A command that changes a file takes --expect N, the number of matches the
 // script assumes: a different number fails it, with nothing written. Exit
@@ -20,13 +22,14 @@ import std;
 import sq.data;
 import sq.text;
 import sqedit.grammars;
+import sqedit.recipes;
 
 namespace {
 
 using Match = sq::text::PatternMatch;
 using sq::text::Pattern;
 
-constexpr std::string_view version = "0.3.0";
+constexpr std::string_view version = "0.4.0";
 
 constexpr std::string_view usage_text = R"(usage: sqedit COMMAND ARGUMENTS [FILE...]
 
@@ -50,9 +53,15 @@ constexpr std::string_view usage_text = R"(usage: sqedit COMMAND ARGUMENTS [FILE
                                        (consumers.sqterm.key, items.0): a string
                                        as itself, anything else as JSON
 
+  recipe NAME ARGS...                  run a refactor recipe here: its changes
+                                       printed (--in-place: made, every file or
+                                       none); --list: the recipes there are
+                                       (sqedit's, ~/.config/sqide/refactors.lua,
+                                       ./refactors.lua)
   call                                 one JSON request on standard input
-                                       (replace.plan, replace.apply), one JSON
-                                       response out: the SDK's tool protocol
+                                       (replace.plan, replace.apply, recipe.list,
+                                       recipe.plan), one JSON response out: the
+                                       SDK's tool protocol
   describe                             what call can be asked, as JSON
 
   -x           match, pick, sub: the pattern must match the whole line
@@ -709,6 +718,30 @@ std::vector<std::string> files_arg(const JsonValue& args) {
     return files;
 }
 
+/// A file's planned changes as replace.plan gives them (and recipe.plan):
+/// where each is, what it takes out and puts in, and the file's stamp.
+JsonValue planned_file(std::string_view path, std::string_view text, std::span<const sq::text::TextChange> changes) {
+    JsonValue::Array listed;
+    for (const sq::text::TextChange& c : changes) {
+        const sq::text::TextPlace at = sq::text::text_place(text, static_cast<std::size_t>(c.begin));
+        listed.emplace_back(JsonValue::Object{
+            {"begin", JsonValue(c.begin)},
+            {"end", JsonValue(c.end)},
+            {"line", JsonValue(static_cast<std::uint64_t>(at.line))},
+            {"column", JsonValue(static_cast<std::uint64_t>(at.column))},
+            {"old", JsonValue(text.substr(c.begin, c.end - c.begin))},
+            {"new", JsonValue(c.text)},
+        });
+    }
+    const sq::text::TextStamp stamp = sq::text::stamp_of(text);
+    return JsonValue::Object{
+        {"path", JsonValue(path)},
+        {"size", JsonValue(stamp.size)},
+        {"hash", JsonValue(hex(stamp.hash))},
+        {"changes", JsonValue(std::move(listed))},
+    };
+}
+
 /// replace.plan: every change a pattern and replacement would make, with
 /// each file's stamp, so replace.apply can tell a file that moved on.
 JsonValue replace_plan(const JsonValue& args) {
@@ -725,26 +758,8 @@ JsonValue replace_plan(const JsonValue& args) {
             refuse(in_replacement ? "replacement" : "pattern", std::format("{}: {}", path, changes.error().what()));
         }
         if (changes->empty()) continue;
-        JsonValue::Array listed;
-        for (const sq::text::TextChange& c : *changes) {
-            const sq::text::TextPlace at = sq::text::text_place(text, static_cast<std::size_t>(c.begin));
-            listed.emplace_back(JsonValue::Object{
-                {"begin", JsonValue(c.begin)},
-                {"end", JsonValue(c.end)},
-                {"line", JsonValue(static_cast<std::uint64_t>(at.line))},
-                {"column", JsonValue(static_cast<std::uint64_t>(at.column))},
-                {"old", JsonValue(std::string_view(text).substr(c.begin, c.end - c.begin))},
-                {"new", JsonValue(c.text)},
-            });
-        }
         count += changes->size();
-        const sq::text::TextStamp stamp = sq::text::stamp_of(text);
-        files.emplace_back(JsonValue::Object{
-            {"path", JsonValue(path)},
-            {"size", JsonValue(stamp.size)},
-            {"hash", JsonValue(hex(stamp.hash))},
-            {"changes", JsonValue(std::move(listed))},
-        });
+        files.push_back(planned_file(path, text, *changes));
     }
     return JsonValue::Object{{"files", JsonValue(std::move(files))}, {"count", JsonValue(count)}};
 }
@@ -759,9 +774,10 @@ void remove_parts(const std::vector<Part>& parts) {
     for (const Part& p : parts) std::filesystem::remove(p.part, ec);
 }
 
-/// replace.apply: a plan's changes made, every file or none. A file that
-/// is not the one planned for (its size or hash), changes out of order or
-/// out of range, or a count that is not the plan's, write nothing.
+/// replace.apply: a plan's changes made, every file or none, then its
+/// moves (recipe.plan's). A file that is not the one planned for (its size
+/// or hash), changes out of order or out of range, a count that is not the
+/// plan's, or a move onto a file that is there, write nothing.
 JsonValue replace_apply(const JsonValue& args) {
     namespace fs = std::filesystem;
     struct Made {
@@ -769,7 +785,22 @@ JsonValue replace_apply(const JsonValue& args) {
     };
     std::vector<Made> made;
     std::uint64_t count = 0;
-    for (const JsonValue& f : array_arg(args, "files")) {
+    static const JsonValue::Array none;
+    const JsonValue::Array& listed_files = member(args, "files") ? array_arg(args, "files") : none;
+    const JsonValue::Array& listed_moves = member(args, "moves") ? array_arg(args, "moves") : none;
+    struct Move {
+        std::string from, to;
+    };
+    std::vector<Move> moves;
+    for (const JsonValue& m : listed_moves) {
+        Move move{string_arg(m, "from", "each move's "), string_arg(m, "to", "each move's ")};
+        std::error_code ec;
+        if (!fs::is_regular_file(move.from, ec)) refuse("unreadable", std::format("{}: no such file to move; nothing was written", move.from));
+        if (fs::exists(move.to, ec) || std::ranges::contains(moves, move.to, &Move::to))
+            refuse("exists", std::format("{}: a file is there already; nothing was written", move.to));
+        moves.push_back(std::move(move));
+    }
+    for (const JsonValue& f : listed_files) {
         const std::string path = string_arg(f, "path", "each file's ");
         if (std::ranges::contains(made, path, &Made::path)) refuse("args", std::format("{} is listed twice", path));
         sq::text::TextStamp planned{.size = number_arg(f, "size", "each file's ")};
@@ -794,7 +825,7 @@ JsonValue replace_apply(const JsonValue& args) {
         count += changes.size();
         made.push_back({path, std::move(*changed)});
     }
-    if (made.empty()) refuse("args", "'files' must list at least one file");
+    if (made.empty() && moves.empty()) refuse("args", "'files' or 'moves' must list at least one");
     if (const JsonValue* expected = member(args, "count")) {
         const auto n = whole_number(*expected);
         if (!n) refuse("args", "'count' must be a whole number");
@@ -834,7 +865,77 @@ JsonValue replace_apply(const JsonValue& args) {
         }
         written.emplace_back(parts[i].path);
     }
-    return JsonValue::Object{{"files", JsonValue(std::move(written))}, {"count", JsonValue(count)}};
+    JsonValue::Array moved;
+    for (const Move& m : moves) {
+        std::error_code ec;
+        if (const fs::path dir = fs::path(m.to).parent_path(); !dir.empty()) fs::create_directories(dir, ec);
+        if (!ec) fs::rename(m.from, m.to, ec);
+        if (ec) {
+            refuse("unwritable", std::format("{}: cannot move it to {}; {}", m.from, m.to,
+                                             written.empty() && moved.empty() ? std::string("nothing else was done")
+                                                                               : std::string("the changes before it were made")));
+        }
+        moved.emplace_back(JsonValue::Object{{"from", JsonValue(m.from)}, {"to", JsonValue(m.to)}});
+    }
+    JsonValue::Object result{{"files", JsonValue(std::move(written))}, {"count", JsonValue(count)}};
+    if (!moves.empty()) result.emplace("moves", JsonValue(std::move(moved)));
+    return result;
+}
+
+/// The workspace a recipe call is for: 'root', or where sqedit runs.
+std::filesystem::path root_arg(const JsonValue& args) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path root = member(args, "root") ? fs::path(string_arg(args, "root")) : fs::current_path(ec);
+    if (ec || !fs::is_directory(root, ec)) refuse("args", std::format("{}: not a folder", root.string()));
+    return root;
+}
+
+/// recipe.list: the refactors a workspace has, sqedit's own first.
+JsonValue recipe_list(const JsonValue& args) {
+    auto listed = sqedit::list_recipes(root_arg(args));
+    if (!listed) refuse(listed.error().code, listed.error().message);
+    JsonValue::Array recipes;
+    for (const sqedit::RecipeInfo& r : *listed) {
+        JsonValue::Array names;
+        for (const std::string& a : r.args) names.emplace_back(a);
+        recipes.emplace_back(JsonValue::Object{{"name", JsonValue(r.name)},
+                                               {"summary", JsonValue(r.summary)},
+                                               {"args", JsonValue(std::move(names))},
+                                               {"from", JsonValue(r.from)}});
+    }
+    return JsonValue::Object{{"recipes", JsonValue(std::move(recipes))}};
+}
+
+/// recipe.plan: a recipe run, its changes planned as replace.plan plans
+/// them (paths under 'root'), with the files it moves.
+JsonValue recipe_plan(const JsonValue& args) {
+    const std::filesystem::path root = root_arg(args);
+    const std::string name = string_arg(args, "name");
+    std::vector<std::string> given;
+    if (member(args, "args")) {
+        for (const JsonValue& a : array_arg(args, "args")) {
+            const std::string* s = a.string_if();
+            if (!s) refuse("args", "'args' must list strings");
+            given.push_back(*s);
+        }
+    }
+    auto plan = sqedit::plan_recipe(root, name, given);
+    if (!plan) refuse(plan.error().code, plan.error().message);
+    JsonValue::Array files;
+    std::uint64_t count = 0;
+    for (const sqedit::RecipeFile& f : plan->files) {
+        count += f.changes.size();
+        files.push_back(planned_file((root / f.path).string(), f.text, f.changes));
+    }
+    JsonValue::Array moves;
+    for (const sqedit::RecipeMove& m : plan->moves) {
+        moves.emplace_back(JsonValue::Object{{"from", JsonValue((root / m.from).string())},
+                                             {"to", JsonValue((root / m.to).string())}});
+    }
+    return JsonValue::Object{{"files", JsonValue(std::move(files))},
+                             {"moves", JsonValue(std::move(moves))},
+                             {"count", JsonValue(count)}};
 }
 
 std::string json_text(const JsonValue& v) {
@@ -872,7 +973,9 @@ int cmd_call() {
         JsonValue result;
         if (*name == "replace.plan") result = replace_plan(*args);
         else if (*name == "replace.apply") result = replace_apply(*args);
-        else return respond_error("command", std::format("no command '{}' (replace.plan, replace.apply; sqedit describe)", *name), 1);
+        else if (*name == "recipe.list") result = recipe_list(*args);
+        else if (*name == "recipe.plan") result = recipe_plan(*args);
+        else return respond_error("command", std::format("no command '{}' (replace.plan, replace.apply, recipe.list, recipe.plan; sqedit describe)", *name), 1);
         out(json_text(JsonValue::Object{{"sq", JsonValue(std::uint64_t{1})}, {"ok", JsonValue(true)}, {"result", std::move(result)}}));
         out("\n");
         return 0;
@@ -899,7 +1002,17 @@ int cmd_describe() {
     };
     const JsonValue apply = O{
         {"summary", JsonValue("a plan's changes made, every file or none")},
-        {"args", JsonValue(O{{"files", arg("array", true)}, {"count", arg("integer", false)}})},
+        {"args", JsonValue(O{{"files", arg("array", false)}, {"moves", arg("array", false)}, {"count", arg("integer", false)}})},
+        {"result", JsonValue(O{{"type", JsonValue("object")}})},
+    };
+    const JsonValue list = O{
+        {"summary", JsonValue("the refactor recipes a workspace has: sqedit's, the person's, the workspace's")},
+        {"args", JsonValue(O{{"root", arg("string", false)}})},
+        {"result", JsonValue(O{{"type", JsonValue("object")}})},
+    };
+    const JsonValue recipe = O{
+        {"summary", JsonValue("a recipe run: its changes planned as replace.plan's, with the files it moves")},
+        {"args", JsonValue(O{{"root", arg("string", false)}, {"name", arg("string", true)}, {"args", arg("array", false)}})},
         {"result", JsonValue(O{{"type", JsonValue("object")}})},
     };
     out(json_text(O{
@@ -907,10 +1020,66 @@ int cmd_describe() {
         {"tool", JsonValue("sqedit")},
         {"version", JsonValue(version)},
         {"speaks", JsonValue(JsonValue::Array{JsonValue(std::uint64_t{1})})},
-        {"commands", JsonValue(O{{"replace.plan", plan}, {"replace.apply", apply}})},
+        {"commands", JsonValue(O{{"replace.plan", plan}, {"replace.apply", apply}, {"recipe.list", list}, {"recipe.plan", recipe}})},
     }));
     out("\n");
     return 0;
+}
+
+
+/// sqedit recipe [--list] [--in-place] NAME ARGS...: a recipe run in the
+/// folder sqedit runs in; its changes printed, or (--in-place) made.
+int cmd_recipe(std::span<const std::string_view> args) {
+    bool list = false, in_place = false;
+    std::vector<std::string> rest;
+    for (const std::string_view a : args) {
+        if (a == "--list") list = true;
+        else if (a == "--in-place") in_place = true;
+        else rest.emplace_back(a);
+    }
+    try {
+        if (list) {
+            const JsonValue listed = recipe_list(JsonValue::Object{});
+            for (const JsonValue& r : *member(listed, "recipes")->array_if()) {
+                std::string names;
+                for (const JsonValue& a : *member(r, "args")->array_if()) names += std::format(" <{}>", *a.string_if());
+                out(std::format("{}{}  {} ({})\n", *member(r, "name")->string_if(), names,
+                                *member(r, "summary")->string_if(), *member(r, "from")->string_if()));
+            }
+            return 0;
+        }
+        if (rest.empty()) {
+            std::cerr << "sqedit: recipe NAME ARGS... (sqedit recipe --list)\n";
+            return 2;
+        }
+        JsonValue::Array given;
+        for (std::size_t i = 1; i < rest.size(); ++i) given.emplace_back(rest[i]);
+        JsonValue plan = recipe_plan(JsonValue::Object{{"root", JsonValue(".")}, {"name", JsonValue(rest[0])},
+                                                       {"args", JsonValue(std::move(given))}});
+        const JsonValue::Array& files = *member(plan, "files")->array_if();
+        const JsonValue::Array& moves = *member(plan, "moves")->array_if();
+        auto shown = [](std::string_view path) { return path.starts_with("./") ? path.substr(2) : path; };
+        for (const JsonValue& f : files) {
+            const std::string_view path = shown(*member(f, "path")->string_if());
+            for (const JsonValue& c : *member(f, "changes")->array_if()) {
+                out(std::format("{}:{}:{}: {} -> {}\n", path, *whole_number(*member(c, "line")),
+                                *whole_number(*member(c, "column")), json_text(*member(c, "old")),
+                                json_text(*member(c, "new"))));
+            }
+        }
+        for (const JsonValue& m : moves)
+            out(std::format("{} -> {}\n", shown(*member(m, "from")->string_if()), shown(*member(m, "to")->string_if())));
+        if (files.empty() && moves.empty()) {
+            std::cerr << "sqedit: the recipe changes nothing\n";
+            return 1;
+        }
+        if (in_place) (void)replace_apply(plan);
+        return 0;
+    } catch (const CallFailure& f) {
+        std::cout.flush();
+        std::cerr << "sqedit: " << f.message << "\n";
+        return f.code == "no_recipe" || f.code == "args" ? 2 : 1;
+    }
 }
 
 }  // namespace
@@ -926,6 +1095,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (args[0] == "call") return cmd_call();
+    if (args[0] == "recipe") return cmd_recipe(std::span(args).subspan(1));
     if (args[0] == "describe") return cmd_describe();
     try {
         const std::string_view command = args[0];
