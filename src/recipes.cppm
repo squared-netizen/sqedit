@@ -161,10 +161,29 @@ namespace {
 
 /// A file of the workspace as a run has made it so far.
 struct Open {
-    std::string text;     ///< as read
-    std::string now;      ///< with the changes made
+    std::string text;                    ///< as read
+    std::optional<std::string> changed;  ///< with the changes made, once there are any
     std::vector<sq::text::TextChange> changes;  ///< over `text`
+
+    /// The file as the run has made it so far: one copy until it changes.
+    [[nodiscard]] std::string_view now() const noexcept { return changed ? std::string_view(*changed) : text; }
 };
+
+/// All of `in`, in one read where the stream knows its size.
+std::string read_all(std::ifstream& in) {
+    std::string out;
+    in.seekg(0, std::ios::end);
+    const auto size = in.tellg();
+    if (size < 0) {  // a pipe, or anything else with no size: a byte at a time
+        in.clear();
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    }
+    out.resize(static_cast<std::size_t>(size));
+    in.seekg(0);
+    in.read(out.data(), size);
+    out.resize(static_cast<std::size_t>(in.gcount()));
+    return out;
+}
 
 /// One run's state: the workspace, its files read so far, the recipes defined.
 struct Run {
@@ -207,8 +226,7 @@ Open* open_file(Run& run, std::string_view given) {
     if (!in) {
         return nullptr;
     }
-    std::string text(std::istreambuf_iterator<char>(in), {});
-    Open o{.text = text, .now = std::move(text), .changes = {}};
+    Open o{.text = read_all(in), .changed = std::nullopt, .changes = {}};
     return &run.open.emplace(path, std::move(o)).first->second;
 }
 
@@ -245,12 +263,12 @@ void change(lua_State* L, Open& file, std::vector<sq::text::TextChange> later) {
     if (!composed.has_value()) {
         luaL_error(L, "%s", composed.error().what());
     }
-    auto made = sq::text::apply_changes(file.now, sq::text::stamp_of(file.now), later);
+    auto made = sq::text::apply_changes(file.now(), sq::text::stamp_of(file.now()), later);
     if (!made.has_value()) {
         luaL_error(L, "%s", made.error().what());
     }
     file.changes = std::move(*composed);
-    file.now = std::move(*made);
+    file.changed = std::move(*made);
 }
 
 std::string string_field(lua_State* L, int table, const char* key, bool required) {
@@ -429,7 +447,8 @@ int l_read(lua_State* L) {
         lua_pushnil(L);
         return 1;
     }
-    lua_pushlstring(L, file->now.data(), file->now.size());
+    const std::string_view now = file->now();
+    lua_pushlstring(L, now.data(), now.size());
     return 1;
 }
 
@@ -455,12 +474,12 @@ int l_sub(lua_State* L) {
         if (file == nullptr) {
             luaL_error(L, "%s: cannot read it", path.c_str());
         }
-        auto planned = sq::text::plan_changes(file->now, pattern, *with, {.whole = flag_field(L, 1, "whole")});
+        auto planned = sq::text::plan_changes(file->now(), pattern, *with, {.whole = flag_field(L, 1, "whole")});
         if (!planned.has_value()) {
             luaL_error(L, "%s: %s", path.c_str(), planned.error().what());
         }
         if (word) {
-            std::erase_if(*planned, [&](const sq::text::TextChange& c) { return !whole_word(file->now, c.begin, c.end); });
+            std::erase_if(*planned, [&](const sq::text::TextChange& c) { return !whole_word(file->now(), c.begin, c.end); });
         }
         count += static_cast<lua_Integer>(planned->size());
         change(L, *file, std::move(*planned));
@@ -484,7 +503,7 @@ int l_match(lua_State* L) {
         if (file == nullptr) {
             luaL_error(L, "%s: cannot read it", path.c_str());
         }
-        const std::string_view text = file->now;
+        const std::string_view text = file->now();
         // By line (each line its own subject), or the whole text.
         std::vector<std::pair<std::size_t, std::size_t>> subjects;  // begin, size
         if (whole) {
@@ -553,7 +572,7 @@ int l_insert(lua_State* L) {
     if (file == nullptr) {
         luaL_error(L, "%s: cannot read it", path.c_str());
     }
-    const std::string_view text = file->now;
+    const std::string_view text = file->now();
     std::size_t at = 0;
     for (lua_Integer l = 1; l < line; ++l) {
         const std::size_t nl = text.find('\n', at);
@@ -757,7 +776,7 @@ RecipeResult<void> load_all(lua_State* L, Run& run) {
         if (!in) {
             continue;
         }
-        const std::string text(std::istreambuf_iterator<char>(in), {});
+        const std::string text = read_all(in);
         if (auto done = load(text, file.string()); !done.has_value()) {
             return done;
         }
