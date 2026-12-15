@@ -105,10 +105,26 @@ std::size_t number(std::string_view option, std::string_view text) {
     return n;
 }
 
+/// All of `in`, in one read where the stream knows its size.
+std::string read_all(std::ifstream& in) {
+    std::string out;
+    in.seekg(0, std::ios::end);
+    const auto size = in.tellg();
+    if (size < 0) {  // a pipe, or anything else with no size: a byte at a time
+        in.clear();
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    }
+    out.resize(static_cast<std::size_t>(size));
+    in.seekg(0);
+    in.read(out.data(), size);
+    out.resize(static_cast<std::size_t>(in.gcount()));
+    return out;
+}
+
 std::string read_file(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) fail(std::format("{}: cannot read it", path));
-    return std::string(std::istreambuf_iterator<char>(in), {});
+    return read_all(in);
 }
 
 std::string read_stdin() { return std::string(std::istreambuf_iterator<char>(std::cin), {}); }
@@ -662,7 +678,7 @@ std::string hex(std::uint64_t n) { return std::format("{:016x}", n); }
 std::string call_read(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) refuse("unreadable", std::format("{}: cannot read it", path));
-    return std::string(std::istreambuf_iterator<char>(in), {});
+    return read_all(in);
 }
 
 /// The pattern and replacement a plan reads, or the call's failure.
