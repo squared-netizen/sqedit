@@ -68,7 +68,7 @@ constexpr std::string_view usage_text = R"(usage: sqedit COMMAND ARGUMENTS [FILE
                (or, with --whole, the whole file), as grep -x
   -F           the pattern is literal text
   -g GRAMMAR   rules a pattern may call: a .peg file, or one sqedit ships
-               (c, ini, json)
+               (c, cpp, ini, json)
   --whole      match across the whole file, not line by line
   --in-place   sub, wrap: change the files (each written beside, then renamed)
   --expect N   sub, wrap: fail, writing nothing, unless there are N matches

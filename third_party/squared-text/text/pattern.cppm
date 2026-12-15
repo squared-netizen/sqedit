@@ -14,6 +14,8 @@
 //   (p)             grouping
 //   {p}             capture what p matched
 //   {:name: p :}    a named capture (`{:name: p}` too)
+//   =name           the text the last closed {:name: :} capture matched, again
+//                   (LPeg re's back reference: a raw string's own delimiter)
 //   {~ p ~}         a substitution capture: the match, with every capture
 //                   inside replaced by its value
 //   p -> 'text'     a capture whose value is `text` (%0 in it: p's match)
@@ -25,7 +27,8 @@
 //   -- comment      to the end of the line
 //
 // Matching allocates nothing past its two stacks, which grow only when a
-// match needs them. A pattern that backtracks without end hits a step limit
+// match needs them; a search keeps them between the places it tries, and
+// skips every byte no match can start with. A pattern that backtracks without end hits a step limit
 // and fails, as does recursion past a depth limit (a left-recursive rule),
 // rather than hanging the program that asked.
 
@@ -75,6 +78,8 @@ enum class PatternErrorCode : std::uint8_t {
     NoSuchCaptureNumber,
     /// A replacement's {name} that the match did not capture.
     NoSuchCaptureName,
+    /// A back reference (=name) to a named capture the pattern does not have.
+    NoSuchBackReference,
 };
 
 /** @brief Fixed text for `code` (what `PatternError::what()` gives). */
@@ -141,6 +146,8 @@ enum class PatternErrorCode : std::uint8_t {
             return "the replacement asks for a capture by a number the pattern does not have";
         case PatternErrorCode::NoSuchCaptureName:
             return "the replacement asks for a capture by a name the pattern does not have";
+        case PatternErrorCode::NoSuchBackReference:
+            return "=name refers to a named capture ({:name: ... :}) the pattern does not have";
     }
     return "unknown pattern error";
 }
@@ -244,7 +251,7 @@ class Pattern
         [[nodiscard]] PatternResult<std::optional<PatternMatch>>
         match( std::string_view subject, std::size_t at = 0, PatternLimits limits = {} ) const;
 
-        /** @brief The first match at or after `from`, trying each character in turn. */
+        /** @brief The first match at or after `from`, trying each character a match can start with in turn. */
         [[nodiscard]] PatternResult<std::optional<PatternMatch>>
         find( std::string_view subject, std::size_t from = 0, PatternLimits limits = {} ) const;
 

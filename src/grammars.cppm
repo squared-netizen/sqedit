@@ -17,6 +17,9 @@ constexpr char json_text[] = {
 constexpr char c_text[] = {
 #embed "../grammars/c.peg"
 };
+constexpr char cpp_text[] = {
+#embed "../grammars/cpp.peg"
+};
 constexpr char ini_text[] = {
 #embed "../grammars/ini.peg"
 };
@@ -35,6 +38,7 @@ struct ShippedGrammar {
 [[nodiscard]] std::span<const ShippedGrammar> shipped_grammars() noexcept {
     static constexpr ShippedGrammar all[] = {
         {"c", {c_text, sizeof c_text}},
+        {"cpp", {cpp_text, sizeof cpp_text}},
         {"ini", {ini_text, sizeof ini_text}},
         {"json", {json_text, sizeof json_text}},
     };

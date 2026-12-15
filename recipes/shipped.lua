@@ -56,6 +56,7 @@ recipe{
       pattern = "{:head: ('export' %s+)? ('module' / 'import') %s+ :} " .. quote(old) .. " &(%s* [;:])",
       with = "{head}" .. as_is(new),
       files = sources(),
+      scope = "code and comments",  -- doc comments name modules too; a string is someone's data
     }
     if n == 0 then error("no declaration or import of module " .. old .. " in the workspace", 0) end
   end,
@@ -76,7 +77,8 @@ recipe{
     -- Each source's includes: the spelling that names the old file, put
     -- as the one that names the new.
     local changed = {}
-    local uses = match(include_head .. " {:spelled: [^\">]+ :} " .. include_tail, sources())
+    local uses = match(include_head .. " {:spelled: [^\">]+ :} " .. include_tail, sources(),
+                       { scope = "code and comments" })
     for _, use in ipairs(uses) do
       local src, spelled = use.path, use.spelled
       local here = dir_of(src)
@@ -102,6 +104,7 @@ recipe{
             pattern = include_head .. " " .. quote(spelled) .. " " .. include_tail,
             with = "{head}" .. as_is(now) .. "{tail}",
             files = { src },
+            scope = "code and comments",
           }
         end
       end
@@ -145,7 +148,8 @@ recipe{
   args = { "name", "module" },
   run = function(name, module)
     local done = {}
-    for _, use in ipairs(match(quote(name), sources(), { word = true })) do
+    -- A name in a comment or a string is not a use.
+    for _, use in ipairs(match(quote(name), sources(), { word = true, scope = "code" })) do
       if not done[use.path] then
         done[use.path] = true
         local text = read(use.path)
