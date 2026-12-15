@@ -17,14 +17,20 @@
 //   read(path)              a file's text as the plan has made it so far, or
 //                           nil when there is none (paths are the
 //                           workspace's: relative, no ..)
-//   sub{pattern=, with=, files=, whole=, literal=, word=, grammars=}
+//   sub{pattern=, with=, files=, whole=, literal=, word=, scope=, grammars=}
 //                           every match replaced (sqedit sub's patterns and
 //                           replacements); `files` a glob, or a list of
 //                           paths and globs; `word`:
 //                           only matches that are whole words; how many
-//   match(pattern, files [, {whole=, literal=, word=}])
+//   match(pattern, files [, {whole=, literal=, word=, scope=, grammars=}])
 //                           every match: {path=, line=, column=, text=,
 //                           [1]=, [name]= (its captures)}
+//
+// `scope`, in a C or C++ file: "code" leaves comments, strings and
+// characters alone; "code and comments" leaves strings and characters
+// alone; "all" (the default) touches anything. An #include's path, and a
+// header unit's, is code. cpp.peg's `piece` rule says which is which, and
+// other files are all code.
 //   insert(path, line, text) a line put before `line` (1-based; one past
 //                           the last puts it at the end)
 //   move(from, to)          the file moved (after every change is written)
@@ -160,10 +166,20 @@ bool glob_matches(std::string_view glob, std::string_view name) noexcept {
 namespace {
 
 /// A file of the workspace as a run has made it so far.
+/// What a stretch of a C++ file is, as the grammar's `piece` rule says.
+enum class PieceKind : std::uint8_t { Comment, Literal };
+
+/// A comment or a string (or character) in a C++ file: [begin, end) of its text now.
+struct Piece {
+    std::size_t begin = 0, end = 0;
+    PieceKind kind = PieceKind::Comment;
+};
+
 struct Open {
     std::string text;                    ///< as read
     std::optional<std::string> changed;  ///< with the changes made, once there are any
     std::vector<sq::text::TextChange> changes;  ///< over `text`
+    std::optional<std::vector<Piece>> pieces;   ///< its comments and strings now, once a scope asks
 
     /// The file as the run has made it so far: one copy until it changes.
     [[nodiscard]] std::string_view now() const noexcept { return changed ? std::string_view(*changed) : text; }
@@ -194,6 +210,7 @@ struct Run {
     bool listed = false;
     std::vector<RecipeInfo> recipes;
     std::string loading;  ///< the file being read, for RecipeInfo::from
+    std::optional<sq::text::Pattern> piece;  ///< cpp.peg's `piece`, once a scope asks
 };
 
 Run& run_of(lua_State* L) { return *static_cast<Run*>(lua_touserdata(L, lua_upvalueindex(1))); }
@@ -226,7 +243,7 @@ Open* open_file(Run& run, std::string_view given) {
     if (!in) {
         return nullptr;
     }
-    Open o{.text = read_all(in), .changed = std::nullopt, .changes = {}};
+    Open o{.text = read_all(in), .changed = std::nullopt, .changes = {}, .pieces = std::nullopt};
     return &run.open.emplace(path, std::move(o)).first->second;
 }
 
@@ -269,6 +286,7 @@ void change(lua_State* L, Open& file, std::vector<sq::text::TextChange> later) {
     }
     file.changes = std::move(*composed);
     file.changed = std::move(*made);
+    file.pieces.reset();  // read again when a scope asks
 }
 
 std::string string_field(lua_State* L, int table, const char* key, bool required) {
@@ -353,7 +371,7 @@ sq::text::Pattern pattern_of(lua_State* L, std::string_view source, bool literal
                 const auto shipped = std::ranges::find(shipped_grammars(), std::string_view(name),
                                                        &ShippedGrammar::name);
                 if (shipped == shipped_grammars().end()) {
-                    luaL_error(L, "grammars: no grammar '%s' (c, ini, json)", name.c_str());
+                    luaL_error(L, "grammars: no grammar '%s' (c, cpp, ini, json)", name.c_str());
                 }
                 auto g = sq::text::load_pattern_grammar(name + ".peg", std::string(shipped->text));
                 if (!g.has_value()) {
@@ -380,6 +398,133 @@ bool word_byte(char c) noexcept {
 /// right before it or right after.
 bool whole_word(std::string_view text, std::uint64_t begin, std::uint64_t end) noexcept {
     return (begin == 0 || !word_byte(text[begin - 1])) && (end >= text.size() || !word_byte(text[end]));
+}
+
+/// Which text a sub or match may touch in a C++ file.
+enum class Scope : std::uint8_t {
+    All,              ///< everything (and every file that is not C++)
+    CodeAndComments,  ///< not inside a string or a character
+    Code,             ///< not inside a comment, a string or a character
+};
+
+Scope scope_field(lua_State* L, int table) {
+    if (lua_type(L, table) != LUA_TTABLE) {
+        return Scope::All;
+    }
+    lua_getfield(L, table, "scope");
+    Scope out = Scope::All;
+    if (!lua_isnil(L, -1)) {
+        const std::string_view given = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : "";
+        if (given == "code") {
+            out = Scope::Code;
+        } else if (given == "code and comments") {
+            out = Scope::CodeAndComments;
+        } else if (given != "all") {
+            luaL_error(L, "scope: \"code\", \"code and comments\" or \"all\"");
+        }
+    }
+    lua_pop(L, 1);
+    return out;
+}
+
+/// Whether a scope reads `path` as C or C++, by its name.
+bool cxx_path(std::string_view path) {
+    static constexpr std::string_view ends[] = {".c",   ".cc",  ".cpp", ".cxx", ".cppm", ".ixx", ".mpp",
+                                                ".h",   ".hh",  ".hpp", ".hxx", ".inl",  ".ipp", ".tpp"};
+    const std::size_t dot = path.rfind('.');
+    if (dot == std::string_view::npos || path.find('/', dot) != std::string_view::npos) {
+        return false;
+    }
+    return std::ranges::find(ends, path.substr(dot)) != std::ranges::end(ends);
+}
+
+/// Whether the ' at `at` separates a number's digits (1'000'000), not opens a character.
+bool digit_separator(std::string_view text, std::size_t at) {
+    std::size_t start = at;
+    while (start > 0) {
+        const char c = text[start - 1];
+        if (word_byte(c) || c == '\'' || c == '.') {
+            --start;
+        } else {
+            break;
+        }
+    }
+    return start < at && std::isdigit(static_cast<unsigned char>(text[start])) != 0;
+}
+
+/// `file`'s comments and strings, found once for its text now.
+const std::vector<Piece>& pieces_of(lua_State* L, Run& run, std::string_view path, Open& file) {
+    if (file.pieces) {
+        return *file.pieces;
+    }
+    if (!run.piece) {
+        const auto shipped = std::ranges::find(shipped_grammars(), std::string_view("cpp"), &ShippedGrammar::name);
+        auto g = sq::text::load_pattern_grammar("cpp.peg", std::string(shipped->text));
+        if (!g.has_value()) {
+            luaL_error(L, "cpp.peg: %s", g.error().what());
+        }
+        const sq::text::PatternGrammar grammars[] = {std::move(*g)};
+        auto p = sq::text::Pattern::compile("piece", grammars);
+        if (!p.has_value()) {
+            luaL_error(L, "cpp.peg: %s", p.error().what());
+        }
+        run.piece = std::move(*p);
+    }
+    std::vector<Piece> out;
+    const std::string_view text = file.now();
+    for (std::size_t from = 0; from < text.size();) {
+        auto m = run.piece->find(text, from);
+        if (!m.has_value()) {
+            luaL_error(L, "%.*s: cpp.peg: %s", static_cast<int>(path.size()), path.data(), m.error().what());
+        }
+        if (!m->has_value()) {
+            break;
+        }
+        const sq::text::PatternMatch& found = **m;
+        if (found.end == found.begin) {
+            from = found.begin + 1;
+            continue;
+        }
+        std::optional<PieceKind> kind;
+        for (const sq::text::PatternCapture& c : found.captures) {
+            if (c.name == "comment") {
+                kind = PieceKind::Comment;
+            } else if (c.name == "literal") {
+                kind = PieceKind::Literal;
+            } else if (c.name == "code") {
+                kind.reset();
+            } else {
+                continue;
+            }
+            break;
+        }
+        if (kind == PieceKind::Literal && text[found.begin] == '\'' && digit_separator(text, found.begin)) {
+            from = found.begin + 1;
+            continue;
+        }
+        if (kind) {
+            out.push_back({found.begin, found.end, *kind});
+        }
+        from = found.end;
+    }
+    file.pieces = std::move(out);
+    return *file.pieces;
+}
+
+/// Whether [begin, end) of the file touches text that `scope` keeps out
+/// (an empty stretch: whether it is strictly inside such text).
+bool out_of_scope(const std::vector<Piece>& pieces, Scope scope, std::size_t begin, std::size_t end) {
+    // The first piece that ends after `begin`; pieces never overlap.
+    auto at = std::ranges::upper_bound(pieces, begin, {}, &Piece::end);
+    for (; at != pieces.end() && at->begin < std::max(end, begin + 1); ++at) {
+        if (scope == Scope::CodeAndComments && at->kind == PieceKind::Comment) {
+            continue;
+        }
+        if (begin == end ? at->begin < begin : true) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // ---- the API ---------------------------------------------------------------
@@ -458,6 +603,7 @@ int l_sub(lua_State* L) {
     const std::string source = string_field(L, 1, "pattern", true);
     const std::string with_text = string_field(L, 1, "with", true);
     const bool word = flag_field(L, 1, "word");
+    const Scope scope = scope_field(L, 1);
     const sq::text::Pattern pattern = pattern_of(L, source, flag_field(L, 1, "literal"), 1);
     auto with = sq::text::Replacement::compile(with_text);
     if (!with.has_value()) {
@@ -481,6 +627,12 @@ int l_sub(lua_State* L) {
         if (word) {
             std::erase_if(*planned, [&](const sq::text::TextChange& c) { return !whole_word(file->now(), c.begin, c.end); });
         }
+        if (scope != Scope::All && cxx_path(path) && !planned->empty()) {
+            const std::vector<Piece>& pieces = pieces_of(L, run, path, *file);
+            std::erase_if(*planned, [&](const sq::text::TextChange& c) {
+                return out_of_scope(pieces, scope, static_cast<std::size_t>(c.begin), static_cast<std::size_t>(c.end));
+            });
+        }
         count += static_cast<lua_Integer>(planned->size());
         change(L, *file, std::move(*planned));
     }
@@ -494,6 +646,7 @@ int l_match(lua_State* L) {
     const int options = 3;
     const bool whole = flag_field(L, options, "whole");
     const bool word = flag_field(L, options, "word");
+    const Scope scope = scope_field(L, options);
     const sq::text::Pattern pattern = pattern_of(L, source, flag_field(L, options, "literal"), options);
     const std::vector<std::string> paths = files_at(L, run, 2);
     lua_newtable(L);
@@ -504,6 +657,10 @@ int l_match(lua_State* L) {
             luaL_error(L, "%s: cannot read it", path.c_str());
         }
         const std::string_view text = file->now();
+        const std::vector<Piece>* pieces =
+            scope != Scope::All && cxx_path(path) ? &pieces_of(L, run, path, *file) : nullptr;
+        std::size_t placed_at = 0;  // where `place` is
+        sq::text::TextPlace place{.line = 1, .column = 1};
         // By line (each line its own subject), or the whole text.
         std::vector<std::pair<std::size_t, std::size_t>> subjects;  // begin, size
         if (whole) {
@@ -532,10 +689,16 @@ int l_match(lua_State* L) {
                 const sq::text::PatternMatch& found = **m;
                 from = found.end > found.begin ? found.end : found.end + 1;
                 if (found.end == found.begin ||
-                    (word && !whole_word(text, base + found.begin, base + found.end))) {
+                    (word && !whole_word(text, base + found.begin, base + found.end)) ||
+                    (pieces != nullptr && out_of_scope(*pieces, scope, base + found.begin, base + found.end))) {
                     continue;
                 }
-                const sq::text::TextPlace place = sq::text::text_place(text, base + found.begin);
+                // From the match before, not from the top: text_place reads every byte before `at`.
+                const std::size_t now_at = base + found.begin;
+                const sq::text::TextPlace step = sq::text::text_place(text.substr(placed_at, now_at - placed_at), now_at - placed_at);
+                place = step.line > 1 ? sq::text::TextPlace{.line = place.line + step.line - 1, .column = step.column}
+                                      : sq::text::TextPlace{.line = place.line, .column = place.column + step.column - 1};
+                placed_at = now_at;
                 lua_newtable(L);
                 lua_pushlstring(L, path.data(), path.size());
                 lua_setfield(L, -2, "path");

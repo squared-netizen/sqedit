@@ -1,0 +1,33 @@
+-- cpp.peg: C++ (and C) source, as far as a refactor needs to know it: where
+-- code stops and a comment or a string starts.
+--
+--   sqedit match -g cpp 'import_decl' src/*.cppm
+--
+-- A recipe's `scope` reads files with `piece`, the first rule: at each place
+-- it tries the choices in order, and what a choice captures says what the
+-- text is. {:code:} is code that looks like a string (an #include's path, a
+-- header unit's); {:comment:} a comment; {:literal:} a string or character.
+-- A grammars/cpp.peg in the workspace, or in ~/.config/sqide/grammars, takes
+-- this one's place: change `piece` there to teach scope something new.
+
+piece       <- {:code: include / header_unit :} / {:comment: comment :} / {:literal: literal :}
+
+-- Bodies are read a run of plain bytes at a time ([^*]+), not a character
+-- at a time (!'*/' .): a comment is most of what scope reads.
+comment     <- '//' ( [^\%nl]+ / '\' . / '\' )* / '/*' ( [^*]+ / '*' !'/' )* '*/'
+literal     <- raw / string / char
+prefix      <- 'u8' / [uUL]
+string      <- prefix? '"' ( [^"\%nl]+ / '\' . )* '"'
+char        <- prefix? "'" ( [^'\%nl]+ / '\' . )* "'"
+-- R"delim( ... )delim": the text runs to a ')' with the same delim after it.
+raw         <- prefix? 'R"' {:delim: [^(%s"\]* :} '(' ( [^)]+ / ')' !( =delim '"' ) )* ')' =delim '"'
+
+blank       <- [ 	]
+include     <- '#' blank* 'include' blank* ( '<' [^>%nl]* '>' / '"' [^"%nl]* '"' )
+header_unit <- 'import' %s* ( '<' [^>%nl]* '>' / '"' [^"%nl]* '"' )
+directive   <- '#' ( '\' %nl / [^%nl] )*
+
+name        <- [%a_] [%w_]*
+module_name <- name ( '.' name )* ( ':' name ( '.' name )* )?
+module_decl <- ( 'export' %s+ )? 'module' %s+ {:name: module_name :} %s* ';'
+import_decl <- ( 'export' %s+ )? 'import' %s+ {:name: module_name / ':' module_name :} %s* ';'
