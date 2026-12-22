@@ -1,6 +1,6 @@
 # squared's lua module (sq.lua) and its Lua, copied by tools/vendor_squared_lua.sh.
 # Do not edit: change it in squared, then copy it again.
-from: squared abd7058ac687f8ae2757e52d9e12fd1d73c65647
+from: squared 7cb8bdb8dc0d158ce5b3340acb17566e0392dff1
 copied: 2026-12-22
 cd7d455902680982d1e249e32d7fd1baf259b3a6acd6d70b6ef38b04c3d114fb  ./lua/README.md
 31611303561f660701b03f75e090cf729103d9878bf7ac43b49234f17b4f02ba  ./lua/lapi.c
