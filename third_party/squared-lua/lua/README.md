@@ -7,4 +7,5 @@ of `lua.h`). The library's sources, copied unchanged; not the interpreter
 (`lua.c`), the compiler (`luac.c`) or the test library (`ltests.*`). Built
 with `LUA_USE_POSIX` (no `dlopen`: build files load no C modules).
 
-sqmake describes builds in Lua 5.4 (docs/spec.md §1.1, §7.2).
+squared's one copy, sq.lua's (docs/programmer/lua.md): compiled as C++ (build/squared.lua),
+so a Lua error unwinds; sqedit's recipes and sqmake's build files run in its sandbox.

@@ -54,6 +54,7 @@ module;
 export module sqedit.recipes;
 
 import std;
+import sq.lua;
 import sq.text;
 import sqedit.grammars;
 
@@ -868,145 +869,36 @@ int l_quote(lua_State* L) {
     return 1;
 }
 
-/// The sandbox: Lua's safe libraries and the API, in a table of its own.
-void make_env(lua_State* L, Run& run) {
-    lua_newtable(L);
-    const int env = lua_gettop(L);
-    const auto api = [&](const char* name, lua_CFunction f) {
-        lua_pushlightuserdata(L, &run);
-        lua_pushcclosure(L, f, 1);
-        lua_setfield(L, env, name);
-    };
-    api("recipe", &l_recipe);
-    api("files", &l_files);
-    api("read", &l_read);
-    api("sub", &l_sub);
-    api("match", &l_match);
-    api("insert", &l_insert);
-    api("move", &l_move);
-    api("quote", &l_quote);
-    for (const char* lib : {"string", "table", "math", "utf8"}) {
-        lua_getglobal(L, lib);
-        lua_setfield(L, env, lib);
-    }
-    for (const char* f : {"ipairs", "pairs", "next", "type", "tostring", "tonumber", "error", "assert", "select",
-                          "pcall", "rawget", "rawset", "rawequal", "rawlen", "setmetatable", "getmetatable"}) {
-        lua_getglobal(L, f);
-        lua_setfield(L, env, f);
-    }
-    lua_newtable(L);
-    lua_getglobal(L, "os");
-    lua_getfield(L, -1, "getenv");
-    lua_setfield(L, -3, "getenv");
-    lua_pop(L, 1);
-    lua_setfield(L, env, "os");
+/// sqedit's API in the sandbox's environment (squared's sq.lua gives the safe
+/// libraries, os.getenv and the budget), each function given `run`.
+void add_api(sq::lua::Sandbox& sandbox, Run& run) {
+    const std::array<sq::lua::ApiFunction, 8> api{{
+        {"recipe", &l_recipe, &run},
+        {"files", &l_files, &run},
+        {"read", &l_read, &run},
+        {"sub", &l_sub, &run},
+        {"match", &l_match, &run},
+        {"insert", &l_insert, &run},
+        {"move", &l_move, &run},
+        {"quote", &l_quote, &run},
+    }};
+    sandbox.add(api);
 }
 
-/// What one run may spend. The shipped recipes over all of squared (652
-/// files) peak at about 1.3 MB of Lua heap and 140 thousand VM steps (the
-/// matching is sq.text's, in C++, with its own step limit), so these leave
-/// hundreds of times that for real recipes and still stop a runaway one (a
-/// loop that never ends, a table that grows forever) in about a second,
-/// before it holds up sqIDE or the phone's memory.
-constexpr std::size_t lua_memory_cap = std::size_t{64} << 20;  // bytes
-constexpr std::uint64_t lua_step_cap = 100'000'000;            // VM instructions
-constexpr int lua_step_every = 10'000;                         // hook granularity
-
-/// What one Lua state has used, and what it may.
-struct Budget {
-    std::size_t used = 0;
-    std::size_t cap = lua_memory_cap;
-    std::uint64_t steps = 0;
-    std::uint64_t step_cap = lua_step_cap;
-};
-
-/// Lua's allocator, counted against the budget: past the cap, Lua is told
-/// there is no memory and raises "not enough memory" in the recipe.
-void* budget_alloc(void* ud, void* ptr, std::size_t old_size, std::size_t new_size) noexcept {
-    auto& b = *static_cast<Budget*>(ud);
-    const std::size_t had = ptr != nullptr ? old_size : 0;
-    if (new_size == 0) {
-        std::free(ptr);
-        b.used -= had;
-        return nullptr;
-    }
-    if (new_size > had && new_size - had > b.cap - b.used) {
-        return nullptr;
-    }
-    void* got = std::realloc(ptr, new_size);
-    if (got != nullptr) {
-        b.used = b.used - had + new_size;
-    }
-    return got;
-}
-
-/// Every lua_step_every steps: past the cap, the recipe stops. From then on
-/// the hook runs on every step, so a recipe that catches the error with
-/// pcall is stopped again at its very next instruction outside it.
-void step_hook(lua_State* L, lua_Debug*) {
-    Budget* b = nullptr;
-    lua_getallocf(L, reinterpret_cast<void**>(&b));
-    b->steps += lua_step_every;
-    if (b->steps > b->step_cap) {
-        lua_sethook(L, &step_hook, LUA_MASKCOUNT, 1);
-        luaL_where(L, 0);  // the recipe's own line, the one that was running
-        lua_pushfstring(L, "ran past %d million steps", static_cast<int>(b->step_cap / 1'000'000));
-        lua_concat(L, 2);
-        lua_error(L);
-    }
-}
-
-/// A Lua state of its own, on its own budget, closed when it goes.
-struct State {
-    Budget budget;
-    lua_State* L = nullptr;
-    State() : L(lua_newstate(&budget_alloc, &budget)) {
-        if (L != nullptr) {
-            lua_sethook(L, &step_hook, LUA_MASKCOUNT, lua_step_every);
-        }
-    }
-    State(const State&) = delete;
-    State& operator=(const State&) = delete;
-    ~State() {
-        if (L != nullptr) {
-            lua_close(L);
-        }
-    }
-};
-
-/// Every recipe file run in `run`'s environment (left on the stack).
-RecipeResult<void> load_all(lua_State* L, Run& run) {
+/// Every recipe file run in the sandbox, `run`'s API in reach: sqedit's
+/// shipped recipes, then the person's, then the workspace's.
+RecipeResult<void> load_all(sq::lua::Sandbox& sandbox, Run& run) {
+    lua_State* L = sandbox.state();
     if (L == nullptr) {
         return std::unexpected(RecipeError{"recipe", "no memory for Lua"});
     }
-    for (const char* lib : {LUA_STRLIBNAME, LUA_TABLIBNAME, LUA_MATHLIBNAME, LUA_UTF8LIBNAME, LUA_OSLIBNAME}) {
-        const auto open = std::string_view(lib) == LUA_STRLIBNAME    ? &luaopen_string
-                          : std::string_view(lib) == LUA_TABLIBNAME  ? &luaopen_table
-                          : std::string_view(lib) == LUA_MATHLIBNAME ? &luaopen_math
-                          : std::string_view(lib) == LUA_UTF8LIBNAME ? &luaopen_utf8
-                                                                     : &luaopen_os;
-        luaL_requiref(L, lib, open, 1);
-        lua_pop(L, 1);
-    }
-    luaL_requiref(L, LUA_GNAME, &luaopen_base, 1);
-    lua_pop(L, 1);
     lua_newtable(L);
     lua_setfield(L, LUA_REGISTRYINDEX, "sqedit.recipes");
-    make_env(L, run);
-    const int env = lua_gettop(L);
+    add_api(sandbox, run);
     const auto load = [&](std::string_view code, const std::string& name) -> RecipeResult<void> {
         run.loading = name;
-        const std::string chunk = "@" + name;
-        if (luaL_loadbufferx(L, code.data(), code.size(), chunk.c_str(), "t") != LUA_OK) {
-            std::string why = lua_tostring(L, -1);
-            lua_settop(L, env);
-            return std::unexpected(RecipeError{"recipe", std::move(why)});
-        }
-        lua_pushvalue(L, env);
-        lua_setupvalue(L, -2, 1);  // _ENV
-        if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
-            std::string why = lua_tostring(L, -1) != nullptr ? lua_tostring(L, -1) : "an error";
-            lua_settop(L, env);
+        std::string why;
+        if (auto ran = sandbox.run(code, "@" + name, &why); !ran.has_value()) {
             return std::unexpected(RecipeError{"recipe", std::move(why)});
         }
         return {};
@@ -1046,9 +938,9 @@ std::vector<std::filesystem::path> recipe_files(const std::filesystem::path& roo
 }
 
 RecipeResult<std::vector<RecipeInfo>> list_recipes(const std::filesystem::path& root) {
-    State state;
+    sq::lua::Sandbox sandbox;
     Run run{.root = root};
-    if (auto done = load_all(state.L, run); !done.has_value()) {
+    if (auto done = load_all(sandbox, run); !done.has_value()) {
         return std::unexpected(done.error());
     }
     std::ranges::sort(run.recipes, {}, &RecipeInfo::name);
@@ -1057,10 +949,10 @@ RecipeResult<std::vector<RecipeInfo>> list_recipes(const std::filesystem::path& 
 
 RecipeResult<RecipePlan> plan_recipe(const std::filesystem::path& root, std::string_view name,
                                      std::span<const std::string> args) {
-    State state;
+    sq::lua::Sandbox sandbox;
     Run run{.root = root};
-    lua_State* L = state.L;
-    if (auto done = load_all(L, run); !done.has_value()) {
+    lua_State* L = sandbox.state();
+    if (auto done = load_all(sandbox, run); !done.has_value()) {
         return std::unexpected(done.error());
     }
     const auto info = std::ranges::find(run.recipes, name, &RecipeInfo::name);
